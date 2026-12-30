@@ -240,6 +240,15 @@ class DiffFunction:
         return f"<gradbridge.DiffFunction {self.name!r} from {self.framework}, order={self.order}>"
 
 
+def check_seeds(outputs, seeds):
+    """Prevent zip truncation and implicit broadcasting in framework VJPs."""
+    if len(outputs) != len(seeds):
+        raise ValueError(f"expected one cotangent per output, got {len(seeds)} for {len(outputs)}")
+    for i, (o, c) in enumerate(zip(outputs, seeds)):
+        if tuple(o.shape) != tuple(c.shape):
+            raise ValueError(f"cotangent {i} shape {c.shape} differs from output shape {o.shape}")
+
+
 def split_primals(fn: DiffFunction, args: Sequence) -> tuple:
     """Split the argument list of ``fn``'s VJP/JVP rule into ``(primals, cotangents)``.
 

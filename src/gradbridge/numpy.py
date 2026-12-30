@@ -116,6 +116,8 @@ class NumpyFunction:
     def jvp(self, *xs, tangents):
         """Output tangents for the given input tangents."""
         ts = tangents if isinstance(tangents, (tuple, list)) else (tangents,)
+        if len(ts) != len(xs) or any(np.shape(x) != np.shape(t) for x, t in zip(xs, ts)):
+            raise ValueError("expected one matching tangent per input")
         res = self.diff_function.jvp_function.eval(*xs, *ts)
         out = tuple(np.asarray(_convert.to_numpy(r)) for r in res)
         return out[0] if len(out) == 1 else out

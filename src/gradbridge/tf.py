@@ -34,7 +34,7 @@ import tensorflow as tf
 
 from . import _convert
 from . import _tf_native as _tf_op
-from ._core import DiffFunction, Spec, _as_tuple, as_diff_function, infer_n_inputs, split_primals
+from ._core import DiffFunction, Spec, _as_tuple, as_diff_function, check_seeds, infer_n_inputs, split_primals
 
 __all__ = ["from_tf", "to_tf"]
 
@@ -67,6 +67,7 @@ def _make(fn_t: Callable, *, name, n_inputs=None, n_outputs=None, batched=False)
 
     def _bwd(res, *cts):
         tape, txs, outs = res
+        check_seeds(outs, cts)
         grads = tape.gradient(
             list(outs),
             txs,
@@ -108,6 +109,7 @@ def _make(fn_t: Callable, *, name, n_inputs=None, n_outputs=None, batched=False)
                 if _is_float(x):
                     tape.watch(x)
             outs = _as_tuple(fn_t(*txs))
+        check_seeds(outs, cts)
         grads = tape.gradient(
             list(outs),
             txs,
@@ -170,8 +172,9 @@ def _wrapped(dfn: DiffFunction):
             # EagerPyFunc can carry GPU allocations even when its input tensors report CPU
             # placement. The source conversions inspect DLPack instead of forcing a host copy.
             outs = dfn.eval(*args)
-            return [tf.reshape(_convert.to_tf(o, dtype=tf.as_dtype(s.dtype)), s.shape)
-                    for o, s in zip(outs, out_specs)]
+            tensors = [_convert.to_tf(o, dtype=tf.as_dtype(s.dtype))
+                       for o, s in zip(outs, out_specs, strict=True)]
+            return [tf.ensure_shape(t, s.shape) for t, s in zip(tensors, out_specs)]
 
         tout = [tf.as_dtype(s.dtype) for s in out_specs]
         specs = [(s.shape, s.dtype) for s in in_specs + list(out_specs)]
@@ -192,7 +195,7 @@ def _wrapped(dfn: DiffFunction):
         else:
             outs = tf.py_function(callback, inp=list(xs), Tout=tout)
         outs = list(outs) if isinstance(outs, (list, tuple)) else [outs]
-        for o, s in zip(outs, out_specs):
+        for o, s in zip(outs, out_specs, strict=True):
             o.set_shape(s.shape)
 
         def grad(*dys):

@@ -42,7 +42,7 @@ import torch._dynamo  # noqa: F401  (see note above)
 from torch._functorch import eager_transforms as _transforms
 
 from . import _convert
-from ._core import DiffFunction, MaxOrderError, Spec, _as_tuple, _checking, as_diff_function, infer_n_inputs, split_primals
+from ._core import DiffFunction, MaxOrderError, Spec, _as_tuple, _checking, as_diff_function, check_seeds, infer_n_inputs, split_primals
 
 __all__ = ["from_torch", "to_torch"]
 
@@ -126,6 +126,7 @@ def _grads(outs, xs, cts, *, create_graph: bool, owned: bool = False):
     ``owned``: every input is a fresh leaf created by gradbridge, so ``torch.autograd.backward``
     can accumulate into all leaves natively (no graph walk, no Python loop over parameters).
     """
+    check_seeds(outs, cts)
     idx = [i for i, x in enumerate(xs) if x.requires_grad]
     pairs = [(o, c) for o, c in zip(outs, cts) if isinstance(o, torch.Tensor) and o.requires_grad]
     dry_run = getattr(_SHAPE_ONLY, "active", False) or _checking.get()
@@ -313,7 +314,7 @@ def _custom_op(dfn: DiffFunction):
         outs = dfn.eval(*xs)
         specs = dfn.spec(*[_spec_of(x) for x in xs])
         result = []
-        for o, s in zip(outs, specs):
+        for o, s in zip(outs, specs, strict=True):
             t = _convert.to_torch(o, device=device, dtype=_convert.torch_dtype(s.dtype))
             if any(_shares_storage(t, x) for x in xs):
                 t = t.clone()

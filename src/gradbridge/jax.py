@@ -148,7 +148,7 @@ def _callback(dfn: DiffFunction, xs):
     def host(*args):
         outs = dfn.eval(*args)
         # no reshape: under vmap(broadcast_all) the batch dimension is included
-        return tuple(np.asarray(_convert.to_numpy(o), dtype=r.dtype) for o, r in zip(outs, result_shapes))
+        return tuple(np.asarray(_convert.to_numpy(o), dtype=r.dtype) for o, r in zip(outs, result_shapes, strict=True))
 
     vmap_method = "broadcast_all" if dfn.batched else "sequential"
 
@@ -249,11 +249,13 @@ def _make_ffi_callable(wp, dfn: DiffFunction, ins, outs):
         # Runs inside XLA's execution with Warp's current stream set to XLA's stream. DLPack
         # conversions in the sources order their streams against it in both directions.
         results = dfn.eval(*in_arrays)
-        for dst, res in zip(out_arrays, results):
+        for dst, res in zip(out_arrays, results, strict=True):
             src = _convert.to_warp(res, device=dst.device)
             if src.dtype != dst.dtype:
                 src = wp.array(np.asarray(_convert.to_numpy(res), dtype=np.dtype(dst.dtype._type_)), device=dst.device)
-            wp.copy(dst, src.reshape(dst.shape) if src.shape != dst.shape else src)
+            if src.shape != dst.shape:
+                raise ValueError(f"callback output shape {src.shape} differs from expected {dst.shape}")
+            wp.copy(dst, src)
         # The results may be freed (and their memory reused by another framework's allocator on
         # its own stream) as soon as this returns; wait until XLA's stream has finished copying.
         # (The handler also runs for CPU computations, e.g. arrays committed to a CPU device.)

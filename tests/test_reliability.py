@@ -160,3 +160,23 @@ def test_jvp_large_inputs_and_unrepresentable_step():
     tiny = gb.to_numpy(gb.from_numpy(lambda a: a, fd_eps=1.e-10))
     with pytest.raises(ValueError, match="eps"):
         tiny.jvp(x, tangents=np.ones_like(x))
+
+
+@pytest.mark.parametrize("dtype,tol", [(np.float32, 2e-5), (np.float64, 2e-9)])
+def test_local_differences_on_oscillatory_functions(dtype, tol):
+    x = np.array([-10000., 0., 100., 1000.], dtype=dtype)
+    f = gb.to_numpy(gb.from_numpy(np.sin))
+    reference = np.cos(x.astype(np.float64))
+    np.testing.assert_allclose(f.jvp(x, tangents=np.ones_like(x)), reference, atol=tol)
+    with pytest.warns(UserWarning, match="finite differences"):
+        dx, = f.vjp(x, cotangents=np.ones_like(x))
+    np.testing.assert_allclose(dx, reference, atol=tol)
+
+
+def test_direction_cannot_drop_or_reassign_seeds():
+    f = gb.to_numpy(gb.from_numpy(lambda x, y: x + y))
+    x = np.ones(2)
+    with pytest.raises(ValueError, match="tangent"):
+        f.jvp(x, x, tangents=x)
+    with pytest.raises(ValueError, match="resolved locally"):
+        f.jvp(x, x * 1e15, tangents=(x, x))

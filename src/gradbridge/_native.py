@@ -25,6 +25,16 @@ import numpy as np
 
 from . import _convert
 
+def _checked_results(results, shapes):
+    # Validate the entire signature before writing any caller-owned buffer.
+    if len(results) != len(shapes):
+        raise ValueError(f"expected {len(shapes)} callback outputs, got {len(results)}")
+    for i, (result, shape) in enumerate(zip(results, shapes)):
+        if tuple(result.shape) != tuple(shape):
+            raise ValueError(f"callback output {i} shape {result.shape} differs from expected {shape}")
+    return results
+
+
 CALLBACK_TYPE = ctypes.CFUNCTYPE(
     ctypes.c_int,
     ctypes.c_int64,
@@ -168,9 +178,10 @@ class NativeBridge:
             ext = self._streams[key] = torch.cuda.ExternalStream(stream, device=f"cuda:{ordinal}")
         with torch.cuda.stream(ext):
             results = dfn.eval(*[torch.as_tensor(_CudaBuffer(*b), device=f"cuda:{ordinal}") for b in ins])
+            _checked_results(results, [b[1] for b in outs])
             for (ptr, shape, dtype), res in zip(outs, results):
                 view = torch.as_tensor(_CudaBuffer(ptr, shape, dtype), device=f"cuda:{ordinal}")
-                view.copy_(res.reshape(shape) if tuple(res.shape) != shape else res)
+                view.copy_(res)
 
     def _torch_cpu_call(self, dfn, ins, outs):
         """Borrow the caller's CPU buffers as NumPy/PyTorch views, including scalars and empty arrays."""
@@ -183,9 +194,10 @@ class NativeBridge:
 
         inputs = [torch.from_numpy(view(*b)) for b in ins]
         results = dfn.eval(*inputs)
+        _checked_results(results, [b[1] for b in outs])
         for b, res in zip(outs, results):
             dst = view(*b)
-            np.copyto(dst, res.detach().cpu().numpy().reshape(dst.shape), casting="unsafe")
+            np.copyto(dst, res.detach().cpu().numpy(), casting="unsafe")
 
     def _callback(self, cid, n_in, in_ptrs, in_dims, in_ranks, in_dtypes, n_out, out_ptrs, out_dims, out_ranks, out_dtypes, stream, ordinal):
         try:
@@ -219,11 +231,15 @@ class NativeBridge:
                 # The framework's stream is Warp's current stream here: the sources' conversions
                 # order their own streams against it in both directions; the copies run on it.
                 results = dfn.eval(*ins)
+                if len(results) != len(outs):
+                    raise ValueError(f"expected {len(outs)} callback outputs, got {len(results)}")
                 for dst, res in zip(outs, results):
                     src = _convert.to_warp(res, device=dst.device)
                     if src.dtype != dst.dtype:
                         src = wp.array(np.asarray(_convert.to_numpy(res), dtype=np.dtype(dst.dtype._type_)), device=dst.device)
-                    wp.copy(dst, src.reshape(dst.shape) if src.shape != dst.shape else src)
+                    if src.shape != dst.shape:
+                        raise ValueError(f"callback output shape {src.shape} differs from expected {dst.shape}")
+                    wp.copy(dst, src)
                 if stream:
                     # Results may be freed (and reused by another allocator) once this returns.
                     wp.synchronize_stream(wp.get_stream(device))

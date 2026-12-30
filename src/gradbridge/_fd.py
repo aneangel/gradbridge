@@ -51,7 +51,12 @@ def fd_vjp(fn: DiffFunction, *xs, cts, eps=None):
         flat = x.reshape(-1)
         for k in range(flat.size):
             orig = flat[k]
+            # A relative step can span whole oscillations at large x.
+            # Keep defaults local, allowing enough ULPs for large offsets.
             h = e * max(1.0, abs(float(orig)))
+            if eps is None:
+                cap = {8: 2.0 ** -16, 4: 2.0 ** -7}.get(x.dtype.itemsize, 2.0 ** -5)
+                h = max(min(h, cap), 8 * abs(float(np.spacing(orig))))
             hi, lo = x.dtype.type(float(orig) + h), x.dtype.type(float(orig) - h)
             width = float(hi) - float(lo)
             if not np.isfinite(width) or hi == orig or lo == orig:
@@ -87,8 +92,23 @@ def fd_jvp(fn: DiffFunction, *xs, tangents, eps=None):
     precision = max(np.finfo(x.dtype).eps for x, t in active)
     fourth = eps is None and precision >= np.finfo(np.float32).eps
     if eps is None:
-        rate = max(np.max(np.abs(t) / np.maximum(1., np.abs(x)), initial=0.) for x, t in active)
-        h = float(precision) ** (0.2 if fourth else 1 / 3) / (float(rate) or 1.)
+        # Bound the largest displacement independently of the primal
+        # magnitude. Binary steps are exactly representable for unit seeds.
+        speed = max(float(np.max(np.abs(t), initial=0.)) for _, t in active)
+        step = 0.0625 if fourth else 2.0 ** -17
+        if precision >= np.finfo(np.float16).eps:
+            step = 0.125
+        local = step / (speed or 1.)
+        h = local
+        for x, t in active:
+            ulps = np.abs(np.spacing(x).astype(np.float64))
+            required = np.divide(8 * ulps, np.abs(t), out=np.zeros_like(t), where=t != 0)
+            h = max(h, float(np.max(required, initial=0.)))
+        if not np.isfinite(h) or (h > local and any(
+            np.any(h * np.abs(t) > np.maximum(step, 16 * np.abs(np.spacing(x).astype(np.float64))))
+            for x, t in active
+        )):
+            raise ValueError("direction cannot be resolved locally; adjust eps or use a wider dtype")
     else:
         h = validate_eps(eps)
 

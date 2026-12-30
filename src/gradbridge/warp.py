@@ -502,6 +502,8 @@ def to_warp(fn, *, out_dtypes: Optional[Sequence] = None, device=None) -> Callab
                 cts = [o.grad if o.grad is not None else wp.zeros_like(o) for o in w_outs]
                 with _tape_paused():
                     in_cts = dfn.bwd(res, *cts)
+                if len(in_cts) != len(wxs):
+                    raise ValueError("expected one VJP result per Warp input")
                 pairs = [(x, ct) for x, ct in zip(wxs, in_cts) if isinstance(x, wp.array) and x.requires_grad]
                 if pairs and all(_torch_cuda(ct) and x.grad.device.is_cuda for x, ct in pairs):
                     # PyTorch cotangents: accumulate with in-place torch adds on zero-copy views of
@@ -511,11 +513,17 @@ def to_warp(fn, *, out_dtypes: Optional[Sequence] = None, device=None) -> Callab
                     _convert._torch_after_warp(device)
                     for x, ct in pairs:
                         view = wp.to_torch(x.grad, requires_grad=False)
-                        view.add_(ct.reshape(view.shape).to(view.dtype))
+                        if ct.shape != view.shape:
+                            raise ValueError(f"VJP shape {ct.shape} differs from input shape {view.shape}")
+                        view.add_(ct.to(view.dtype))
                     _convert._warp_after_torch(device)
                     return
                 for x, ct in pairs:
                     g = _convert.to_warp(ct, dtype=x.grad.dtype, device=x.grad.device)
+                    if g.shape != x.grad.shape:
+                        raise ValueError(f"VJP shape {g.shape} differs from input shape {x.grad.shape}")
+                    if not x.grad.size:
+                        continue
                     wp.launch(
                         _accumulate,
                         dim=x.grad.size,
