@@ -2,6 +2,8 @@
 
 [![ci](https://github.com/aneangel/gradbridge/actions/workflows/ci.yml/badge.svg)](https://github.com/aneangel/gradbridge/actions/workflows/ci.yml)
 
+[Interactive example](https://aneangel.github.io/gradbridge/) · [Guide](https://github.com/aneangel/gradbridge/blob/main/docs/guide.md) · [PyPI](https://pypi.org/project/gradbridge/)
+
 **Gradients that cross framework boundaries.** Wrap a function written in PyTorch, JAX,
 TensorFlow, NVIDIA Warp or NumPy, then call it — and differentiate through it — from any of
 the others. Supported GPU handoffs share device buffers; NumPy functions execute on the host.

@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gradbridge · Gradients across Python frameworks</title>
+  <meta name="description" content="Call a JAX function from PyTorch and backpropagate through it. Try a spring model, run the Python example and explore Gradbridge benchmarks.">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+</head>
+<body>
+<header>
+  <h1>Gradbridge</h1>
+  <p class="subtitle">Write a function in one framework. Differentiate it in another.</p>
+  <a class="author" href="https://github.com/aneangel">Anthony Angeles</a>
+  <nav aria-label="Project links">
+    <a href="#example"><svg viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18"/></svg>Quick start</a>
+    <a href="https://github.com/aneangel/gradbridge"><svg viewBox="0 0 24 24"><path d="M8 21v-3c-4 1-4-2-6-3m14 6v-4a4 4 0 0 0-1-3c4-.5 6-2 6-6a5 5 0 0 0-1.6-3.6A8 8 0 0 0 19 1l-4 2a16 16 0 0 0-6 0L5 1a8 8 0 0 0-.4 3.4A5 5 0 0 0 3 8c0 4 2 5.5 6 6a4 4 0 0 0-1 3v4"/></svg>GitHub</a>
+    <a href="https://pypi.org/project/gradbridge/"><svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5v10l-10 5-10-5zM2 7l10 5 10-5M12 12v10M7 4.5l10 5"/></svg>PyPI</a>
+    <a href="#results"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V8"/></svg>Results</a>
+  </nav>
+</header>
+<main>
+  <p class="lead">Suppose your simulator runs in JAX and your training loop runs in PyTorch.
+    Gradbridge lets you call the simulator like a PyTorch function. When you call <code>backward()</code>,
+    the gradient travels back through JAX to the parameter you want to learn.</p>
+  <figure aria-labelledby="demo-title">
+    <div class="experiment">
+      <div class="plot">
+        <div class="legend"><span>JAX prediction</span><span>Target motion</span></div>
+        <svg id="wave" viewBox="0 0 510 240" role="img" aria-label="Position of a mass over three seconds at the selected and target spring stiffness">
+          <g class="grid">
+            <path d="M35 20H489M35 67H489M35 161H489M35 208H489M35 20V208M186 20V208M337 20V208M488 20V208"/>
+            <path class="axis" d="M35 114H489"/>
+          </g>
+          <g class="ticks">
+            <text x="14" y="25">1</text><text x="14" y="119">0</text><text x="6" y="213">−1</text>
+            <text x="31" y="232">0</text><text x="175" y="232">1 s</text><text x="326" y="232">2 s</text><text x="472" y="232">3 s</text>
+          </g>
+          <path id="prediction" class="curve"/>
+          <path id="target" class="curve"/>
+        </svg>
+      </div>
+      <div class="controls">
+        <h2 id="demo-title">Fit a spring</h2>
+        <label for="stiffness"><span>Stiffness <i>k</i></span> <output id="k" for="stiffness">2.00</output></label>
+        <input type="range" id="stiffness" min="1" max="8" step="0.0001" value="2">
+        <dl>
+          <div><dt>Mean squared error</dt><dd id="loss">—</dd></div>
+          <div><dt>Gradient <i>dL/dk</i></dt><dd id="grad">—</dd></div>
+        </dl>
+        <div class="actions"><button id="step">Take a gradient step</button><button id="reset">Reset</button></div>
+        <span role="status" id="notice"></span>
+      </div>
+    </div>
+    <figcaption>Drag the slider or take a gradient step to fit the blue curve to the dashed one.
+      The target is a simulated spring with <i>k</i> = 4. This browser demo uses the analytic derivative.
+      The Python example below computes it through Gradbridge.</figcaption>
+    <noscript>Enable JavaScript to try the interactive fit. The Python example works independently.</noscript>
+  </figure>
+  <section id="example">
+    <h2>Try it in Python</h2>
+    <p>Install the two frameworks you need. This example runs on a CPU.</p>
+    <pre><code id="install">pip install "gradbridge[torch,jax]"</code></pre>
+    <p>The mass starts at rest, one unit from equilibrium. JAX predicts its position over time.
+      PyTorch compares that prediction with the measurements and updates the stiffness.</p>
+    <pre><code id="python"><b>import</b> gradbridge <b>as</b> gb
+<b>import</b> jax.numpy <b>as</b> jnp
+<b>import</b> torch
+
+<b>def</b> <em>spring</em>(k):
+    t = jnp.linspace(0., 3., 121)
+    <b>return</b> jnp.cos(jnp.sqrt(k) * t)
+
+<mark>predict = gb.to_torch(gb.from_jax(spring))</mark>
+
+target = predict(torch.tensor(4.0))
+k = torch.tensor(2.0, requires_grad=True)
+optimizer = torch.optim.SGD([k], lr=2.0)
+
+<b>for</b> _ <b>in</b> range(12):
+    optimizer.zero_grad()
+    loss = (predict(k) - target).square().mean()
+    loss.backward()
+    optimizer.step()
+
+print(round(k.item(), 2))  <span># 4.0</span></code></pre>
+    <p>Use <code>from_jax</code> to wrap the function and <code>to_torch</code> to call it.
+      You can also connect TensorFlow, NVIDIA Warp and NumPy. For NumPy, supply a derivative
+      or use the finite-difference fallback. Supported GPU pairs can share device memory.</p>
+    <p><a href="https://github.com/aneangel/gradbridge/blob/main/docs/guide.md">Read the framework guide</a>
+      or <a href="https://github.com/aneangel/gradbridge/blob/main/examples/spring_identification.py">fit a simulated spring with Warp</a>.</p>
+  </section>
+  <section id="results">
+    <h2>What does the bridge cost?</h2>
+    <p>On a 64 × 64 grid, four fluid simulation steps and a backward pass took
+      <strong>46.1 ms</strong> in PhiFlow with JAX. Calling the same solver from PyTorch
+      through Gradbridge took <strong>47.0 ms</strong>. The relative difference in the initial
+      velocity gradient was about 1 × 10<sup>−7</sup>.</p>
+    <h3>Reusing a matrix across steps</h3>
+    <p>For fixed systems, Gradbridge can factor the matrix once and reuse it to solve for
+      both the state and its gradients. The native implementations below also reuse their factors.</p>
+    <table>
+      <caption>Time per step on one RTX 5090, in microseconds. Lower is faster.</caption>
+      <thead>
+        <tr><th scope="col" rowspan="2">FP32 workload</th><th scope="colgroup" colspan="2">JAX</th><th scope="colgroup" colspan="2">PyTorch</th></tr>
+        <tr><th scope="col">Native</th><th scope="col">Bridged</th><th scope="col">Native</th><th scope="col">Bridged</th></tr>
+      </thead>
+      <tbody>
+        <tr><th scope="row">Dense 64 × 64</th><td>197.3</td><td>131.3</td><td>156.4</td><td>96.0</td></tr>
+        <tr><th scope="row">Dense 128 × 128</th><td>295.6</td><td>293.5</td><td>260.7</td><td>247.9</td></tr>
+        <tr><th scope="row">Tri&shy;diagonal, 128 rows</th><td>114.5</td><td>58.8</td><td>67.0</td><td>44.0</td></tr>
+      </tbody>
+    </table>
+    <p class="note">Medians over 20 runs of 12 steps at seed 53. Each step includes the state update
+      and local gradients. Setup and compilation are excluded. The 128 × 128 JAX timings are effectively tied.</p>
+    <p>These optional CUDA solvers have specific shape and precision requirements.
+      See the <a href="https://github.com/aneangel/gradbridge/blob/main/benchmarks/RESULTS.md">complete results and methodology</a>
+      and <a href="https://github.com/aneangel/gradbridge/blob/main/docs/validation.md">gradient checks</a>.</p>
+  </section>
+</main>
+<footer>Gradbridge · <a href="https://github.com/aneangel/gradbridge/releases">Releases</a> · <a href="https://github.com/aneangel/gradbridge/blob/main/LICENSE">Apache 2.0</a></footer>
+</body>
+</html>
