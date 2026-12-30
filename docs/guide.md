@@ -256,6 +256,71 @@ Set `NVCC` to override the CUDA compiler and `CUDA_HOME` for PyTorch headers.
 The two bindings share the CUDA implementation. Each operates on arrays
 already in its own framework. No framework transfer is included in the solve.
 
+### Reuse fixed systems across simulation steps
+
+For a fixed coefficient matrix, call `prepare` once and pass its returned
+snapshot explicitly to every compiled step. The pullback uses the original
+coefficient coordinates, including the original row order after pivoting.
+There is no global cache keyed by tensor address. Edits to A do not update
+an existing snapshot. Treat the factors as read-only and **prepare again
+whenever A changes**, including changes to time step or model parameters
+that affect A. If the matrix varies each step, `gb.solver_vjp("dense", "jax")`
+and the equivalent PyTorch or tridiagonal call include preparation.
+
+```python
+import torch
+import gradbridge as gb
+
+prepare, apply = gb.factorized_vjp("dense", "torch")
+step = torch.compile(apply, fullgraph=True, dynamic=False)
+a = 1.1 * torch.eye(64, device="cuda").repeat(128, 1, 1)
+factors = prepare(a)
+state = torch.randn(128, 64, 2, device="cuda")
+load = torch.randn_like(state)
+w = torch.randn_like(state)
+for _ in range(12):
+    x, da, db = step(factors, state, w)
+    state = x + 0.002 * load
+```
+
+For JAX use `prepare, apply = gb.factorized_vjp("dense", "jax")` and
+`jax.jit(apply)`. Both backends support FP32 or FP64 throughout. In this
+example dA and dB are the derivatives of the current solution contracted
+with W. For a terminal loss you need a reverse sweep over the trajectory
+with the appropriate incoming cotangent and accumulated parameter gradients.
+
+| Problem | A | B and W | Requirements |
+|---|---|---|---|
+| `dense` | (batch, n, n) | (batch, n, 2) | Nonsingular, 1 ≤ n ≤ 128 |
+| `tridiagonal` | (n, 3, batch) | (n, 2, batch) | Strict row diagonal dominance |
+
+Dense preparation packs native pivoted LU and row swaps. The CUDA step
+solves the primal and transposed systems together and forms the dense
+gradient. Tridiagonal storage uses row-aligned lower, diagonal and upper
+entries. The first lower and last upper entries are ignored and have
+zero gradient. The kernel uses a parallel scan for n ≤ 128 and sequential
+Thomas sweeps per batch element for longer systems. A failed dominance
+check invalidates the system. Check for nonfinite outputs, and avoid
+singular or poorly conditioned matrices.
+
+### Planar chain dynamics
+
+`gb.solver_vjp("chain", framework)` takes a (batch, 16, 5) tensor of
+absolute link angles from downward vertical in radians, absolute angular
+velocities, lengths, tip masses and diagonal armature inertias, in that
+order. Lengths, masses and armatures must be positive. The second and
+third tensors are generalized torques in absolute coordinates and the
+acceleration cotangent, both shaped (batch, 16). The outputs are angular
+accelerations, the five input derivatives per link and the torque gradient.
+Use consistent SI units with gravity 9.81 m/s².
+
+This fixed-base model has massless links carrying point masses at the
+tips. It has no contacts or joint limits. The kernel builds a new mass
+matrix for each pose. Symmetry lets it solve for accelerations and the
+adjoint in one elimination. It then contracts the implicit derivatives
+without materializing the full Jacobian. See `benchmarks/bench_dynamics.py`
+for a semi-implicit Euler loop and an independent endpoint-based reference.
+
 ## Repeated PyTorch callbacks on CUDA
 
 For a pure PyTorch computation called many times from JAX or TensorFlow,

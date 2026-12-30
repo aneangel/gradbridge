@@ -1,5 +1,173 @@
 # gradbridge benchmarks
 
+## Recurrent CUDA solvers and independent comparisons
+
+Benchmarked 30 December 2026 on one GeForce RTX 5090, driver 620.70.10,
+Python 3.12.12, PyTorch 2.15.0+cu132 and JAX 0.12.0.1 at `33a7887`.
+The [solver guide](../docs/guide.md#reuse-fixed-systems-across-simulation-steps)
+describes shapes, model assumptions and factor lifetime.
+
+Across seeds 53 and 137, Gradbridge had a lower median in all 40
+framework, size and precision comparisons. Dense speedups ranged from
+1.01× to 1.97× on JAX and 1.04× to 2.47× on PyTorch. Treat the small
+128² FP32 differences as near parity. Tridiagonal speedups ranged from
+1.92× to 2.07× on JAX and 1.52× to 1.64× on PyTorch. Chain speedups
+ranged from 1.85× to 1.95× on JAX and 2.15× to 3.61× on PyTorch.
+The largest Gradbridge relative gradient errors across all steps and seeds
+were 1.39e-6 for FP32 and 4.20e-15 for FP64.
+
+### Time per simulation step
+
+Median microseconds at seed 53, 20 rounds of 12 sequential steps with
+rotating and reversing order. Every call updates state and synchronizes
+the solution and both local VJPs. The table excludes compilation, warmup
+and initial preparation. Both native and Gradbridge reuse factors for
+fixed systems. JAX uses `jax.jit` and PyTorch uses
+`torch.compile(fullgraph=True, dynamic=False)`. Matmul precision is highest.
+
+| Workload | Precision | Native JAX | GB JAX | Native Torch | GB Torch |
+|---|---|---:|---:|---:|---:|
+| Dense 32 | FP32 | 131.4 | 87.2 | 126.0 | 51.3 |
+| Dense 32 | FP64 | 220.3 | 112.0 | 176.3 | 76.0 |
+| Dense 64 | FP32 | 197.3 | 131.3 | 156.4 | 96.0 |
+| Dense 64 | FP64 | 377.0 | 195.6 | 328.0 | 154.8 |
+| Dense 128 | FP32 | 295.6 | 293.5 | 260.7 | 247.9 |
+| Dense 128 | FP64 | 654.7 | 425.9 | 627.4 | 381.7 |
+| Tridiagonal | FP32 | 114.5 | 58.8 | 67.0 | 44.0 |
+| Tridiagonal | FP64 | 223.6 | 115.4 | 110.4 | 67.1 |
+| Chain | FP32 | 110.3 | 58.4 | 146.3 | 40.6 |
+| Chain | FP64 | 236.7 | 127.6 | 197.1 | 91.8 |
+
+### Factor preparation
+
+Median warm setup times in microseconds over 12 calls. Add setup once
+per distinct matrix to estimate total run time. Cross-step reuse is
+unsafe for changing matrices. The chain refactors within each timed step.
+
+| Workload | Precision | Native JAX | GB JAX | Native Torch | GB Torch |
+|---|---|---:|---:|---:|---:|
+| Dense 32 | FP32 | 112.6 | 93.1 | 91.7 | 121.9 |
+| Dense 32 | FP64 | 123.2 | 121.2 | 116.1 | 125.4 |
+| Dense 64 | FP32 | 128.2 | 136.7 | 126.7 | 135.8 |
+| Dense 64 | FP64 | 301.3 | 221.3 | 169.3 | 174.5 |
+| Dense 128 | FP32 | 241.5 | 248.7 | 242.3 | 246.8 |
+| Dense 128 | FP64 | 582.6 | 528.5 | 442.5 | 548.5 |
+| Tridiagonal | FP32 | 134.9 | 85.9 | 69.4 | 53.9 |
+| Tridiagonal | FP64 | 298.9 | 106.0 | 184.1 | 70.1 |
+
+The dense batches have 256, 128 and 64 matrices of orders 32, 64 and
+128. Both implementations prepare pivoted LU. Native code calls its
+framework's LU solve twice and computes the outer products. The sparse
+workload uses 2,048 tridiagonal systems of order 128, comparing precomputed
+parallel cyclic reduction against compact LU with a parallel scan. The
+optional `--direct` flag also measures JAX's direct tridiagonal routine.
+Each fixed system uses two RHS, updating B to X + 0.002 times a fixed load.
+
+The chain workload advances 1,024 independent 16-link planar chains.
+Native code assembles the mass and bias terms, solves two RHS together
+and explicitly contracts the implicit gradient. The fused kernel shares
+one elimination for those RHS. Both update velocity and then angle with
+a 2 ms step. These are derivatives of each step's acceleration or linear
+solution, not backpropagation through time.
+
+### Numerical checks
+
+Every step is checked against NumPy dense solves, SciPy banded solves
+or a separate PyTorch CPU FP64 reference differentiated through endpoint
+kinematics. The gates on relative L2 error are 5e-6 in FP32 and 2e-12
+in FP64, separately for state, solution, each parameter group and RHS.
+The strict suite passed 733 tests without skips, including pivot swaps,
+odd sizes, changes to coefficients and invalid input signatures. The
+spring identification example recovered stiffness 4.0. Six additional
+`gb.gradcheck` runs on CUDA with FP64 central differences passed across
+the two consumers and three solvers. Worst absolute error was 2.15e-8.
+
+```sh
+export PYTHONPATH=src:. XLA_PYTHON_CLIENT_PREALLOCATE=false
+python -m benchmarks.bench_dynamics run.jsonl
+python -m benchmarks.bench_dynamics repeat.jsonl --seed 137
+python -m benchmarks.diagnose_solvers
+```
+
+### Mosaic, Tesseract and PhiFlow
+
+The [Mosaic PhiFlow solver](https://github.com/pasteurlabs/mosaic/tree/230ee5cfab3c6bf5db17f974bab07ad8c7c2c46d/mosaic/tesseracts/navier-stokes-grid/phiflow)
+provides the same periodic Navier–Stokes computation for all paths. Its
+inputs use a vortex velocity at seed 42, viscosity 0.01 and time step
+0.001. Each timed call returns velocity and a VJP for initial velocity
+with a random cotangent. Timings are median milliseconds across 12 rounds
+of three synchronized calls. The direct JAX path compiles both operations.
+The remaining columns expose the solver to PyTorch autograd.
+
+| Grid and steps | Direct PhiFlow JAX | Gradbridge | Tesseract device | Tesseract host |
+|---|---:|---:|---:|---:|
+| 32², 2 | 14.53 | 15.03 | 22.17 | 22.11 |
+| 64², 4 | 46.12 | 47.03 | 62.14 | 62.03 |
+
+The in-process Tesseract-Torch adapter required a result-only schema
+because the periodic run omits obstacle force. For device transport we
+also converted PyTorch tensors to JAX arrays at the endpoint with DLPack.
+The host path includes CPU transfers. The numerical solver is unchanged.
+Gradbridge calls the solver function directly through its JAX-to-Torch
+adapter and bypasses schema validation. This comparison includes those
+interface costs and measures no speedup of the fluid equations themselves.
+Gradbridge relative velocity and gradient errors versus direct PhiFlow
+were below 1.1e-7 on both grids. This is a selected workload, not a
+Mosaic leaderboard submission or a container throughput measurement.
+
+For the 32² case a second diagnostic used the original, unadapted
+Tesseract endpoints and the sum of squared velocities. The in-process
+Tesseract-JAX GPU callback stalled, so the diagnostic calls the forward
+and VJP endpoints directly and uses Mosaic's random directions and
+`fd_eps_sweep` scoring. The Gradbridge gradient differed from that VJP
+by 8.98e-8 relative L2. Over eight directions, centered differences with
+a relative perturbation of 0.1 times the RMS velocity gave a worst
+directional discrepancy of 5.01e-4. At 0.0001 the worst discrepancy
+reached 1.05 as FP32 cancellation became significant. See the raw sweep
+for all six perturbation sizes.
+
+### JAXopt and Enzyme-JAX
+
+The dense comparison uses 128 matrices of order 64 and two RHS. JAXopt
+uses `vmap` over its vector `linear_solve.solve_lu` and JAX autodiff.
+Native JAX uses `jnp.linalg.solve` with autodiff. The fresh Gradbridge
+path includes factorization and the explicit pullback. Only the last
+column assumes an existing factor snapshot. Times in microseconds are
+medians over 16 rounds of 15 synchronized calls.
+
+| Precision | JAXopt | Native JAX | GB fresh | GB reused |
+|---|---:|---:|---:|---:|
+| FP32 | 292.7 | 261.8 | 190.5 | 124.4 |
+| FP64 | 633.5 | 512.7 | 348.2 | 184.0 |
+
+For a matched automatic differentiation test, Enzyme-JAX differentiates
+12 fixed pendulum iterations over 131,072 inputs via `enzyme_jax_ir`.
+Gradbridge translates the equivalent PyTorch function into JAX before
+differentiation. Both return the value and both input gradients. Each
+is checked against the finite iteration reference. No implicit derivative
+is substituted. Median microseconds over 18 rounds of 25 calls indicate
+near parity, with no evidence of a general advantage over Enzyme.
+
+| Precision | Native JAX | GB Torch → JAX | Enzyme-JAX |
+|---|---:|---:|---:|
+| FP32 | 40.3 | 40.2 | 40.4 |
+| FP64 | 150.1 | 148.1 | 149.6 |
+
+The field comparison uses a separate JAX 0.10.0 environment matching
+Mosaic's solver pins. It includes Equinox 0.13.8, PhiFlow 3.4.0, PhiML
+1.16.1, Tesseract Core 1.17.0 with runtime dependencies, Tesseract-JAX
+0.5.1, Tesseract-Torch 0.2.0, JAXopt 0.8.5 and enzyme-ad 0.0.16.
+Set MOSAIC to the root of that checkout and use CUDA-enabled builds.
+
+```sh
+export PYTHONPATH="src:.:$MOSAIC:$MOSAIC/mosaic/tesseracts/navier-stokes-grid/phiflow"
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+python -m benchmarks.bench_field flow flow.jsonl
+python -m benchmarks.diagnose_mosaic
+python -m benchmarks.bench_field jaxopt jaxopt.jsonl
+python -m benchmarks.bench_field enzyme enzyme.jsonl
+```
+
 ## Implicit CUDA solvers on the RTX 5090
 
 Tested 30 December 2026 at `69891e4` with driver 620.70.10, JAX 0.12.0.1
