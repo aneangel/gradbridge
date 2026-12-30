@@ -72,7 +72,7 @@ def main():
     modules = {p.stem for p in (root / "tests").glob("test_*.py")}
     required = {"test_gpu", "test_gpu_advanced", "test_warp_capture", "test_rollout_reliability",
                 "test_downstream", "test_reliability", "test_limitation_fixes",
-                "test_matrix", "test_advanced", "test_torch_forward"}
+                "test_matrix", "test_advanced", "test_torch_forward", "test_numerical_contracts"}
     if not (root / "src/gradbridge").is_dir() or required - modules:
         parser.error("Use the complete updated checkout. Missing tests: " + str(sorted(required - modules)))
 

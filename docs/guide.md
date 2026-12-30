@@ -277,7 +277,10 @@ output_tangent = numpy_f.jvp(x, tangents=np.ones_like(x))
 Without `vjp=`, the first VJP evaluation warns and uses finite differences. Without `jvp=`,
 JVPs use directional finite differences. Samples preserve the input dtypes and each
 derivative uses its output's dtype. The default uses four evaluations for float16
-or float32 inputs and two for float64. The step scales with the inputs and direction.
+or float32 inputs and two for float64. The default limits the largest displacement along the direction and accounts
+for the spacing of representable input values. If resolving one component
+would require moving others too far, the fallback raises a ValueError.
+See the [numerical tests and error measurements](validation.md#what-the-numerical-tests-establish).
 An explicit `fd_eps=` selects a two-sample central difference with that step.
 If a nonzero perturbation rounds away, adjust the step or provide an analytic
 `jvp=`. Near discontinuities or domain boundaries even representable steps can

@@ -102,14 +102,17 @@ def _np(a):
 def _check(vals, grads, d, dtype):
     """Values and gradients match the float64 reference and keep the input dtype."""
     d64 = {k: v.astype(np.float64) for k, v in d.items()}
+    assert len(vals) == len(grads) == 2
     for got, want in zip(vals, ref_values(d64["x"], d64["y"])):
         got = _np(got)
         assert got.dtype == np.dtype(dtype), f"output dtype {got.dtype} != {dtype}"
-        np.testing.assert_allclose(got.reshape(np.shape(want)), want, **TOLS[dtype])
+        assert np.shape(got) == np.shape(want)
+        np.testing.assert_allclose(got, want, **TOLS[dtype])
     for got, want in zip(grads, ref_vjp(d64["x"], d64["y"], d64["c1"], d64["c2"])):
         got = _np(got)
         assert got.dtype == np.dtype(dtype), f"gradient dtype {got.dtype} != {dtype}"
-        np.testing.assert_allclose(got.reshape(np.shape(want)), want, **TOLS[dtype])
+        assert np.shape(got) == np.shape(want)
+        np.testing.assert_allclose(got, want, **TOLS[dtype])
 
 
 # ----------------------------------------------------------------------------- consumer runners

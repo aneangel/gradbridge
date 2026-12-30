@@ -61,3 +61,71 @@ before sharing logs. The script uploads nothing.
 
 This checks correctness on one GPU. Benchmarks, multiple GPUs and other
 driver or framework combinations need separate runs.
+
+## What the numerical tests establish
+
+The multiscale matrix in `tests/test_numerical_contracts.py` exercises
+five sources (NumPy, PyTorch, JAX, TensorFlow and Warp) against five CPU
+consumers and four GPU consumers in float32 and float64. NumPy executes
+on the host by design. The GPU cases check device placement for the
+consumer's values and gradients. There is no NumPy GPU consumer.
+
+For the pair of outputs `(sin(x) * y, sum(x²))` and upstream weights
+`(c, d)`, the independent reference is
+
+```text
+dx = c * cos(x) * y + 2 * d * x
+dy = c * sin(x)
+```
+
+The reference uses the exact test inputs promoted to float64. Each result
+must have the expected shape and dtype. The allowed absolute error per
+element is `atol + rtol * abs(reference)`.
+
+| Storage | atol | rtol |
+| --- | ---: | ---: |
+| float32 | 1e-6 | 1e-5 |
+| float64 | 1e-11 | 1e-9 |
+
+The adjoint test also checks `dot(Jv, w) = dot(v, Jᵀw)` through PyTorch
+for every source with forward mode. It compares the forward derivative
+to the analytic formula because two incorrect implementations can agree
+with each other. Warp sources support reverse mode only. The separate
+rollout tests check 512 simulation steps with shared state and repeated
+backward calls. These tests do not establish a general error bound for
+arbitrary simulations, low-precision solvers or other hardware.
+
+### Reproduce the NumPy finite-difference sweep
+
+The default numerical fallback for `sin` previously took steps spanning
+multiple periods at large float32 inputs. Run this from an installed
+checkout. The warning about the missing analytic VJP is expected.
+
+```python
+import numpy as np
+import gradbridge as gb
+
+for dtype in (np.float32, np.float64):
+    x = np.linspace(-10000, 10000, 2001, dtype=dtype)
+    f = gb.to_numpy(gb.from_numpy(np.sin))
+    j = f.jvp(x, tangents=np.ones_like(x))
+    g, = f.vjp(x, cotangents=np.ones_like(x))
+    ref = np.cos(x.astype(np.float64))
+    print(dtype, np.max(np.abs(j - ref)), np.max(np.abs(g - ref)))
+```
+
+On a Linux CPU with Python 3.12 and NumPy 2.5.5, the observed maximum
+absolute errors were as follows. These measurements concern only this
+grid, function and direction.
+
+| Input | Forward (JVP) | Reverse (VJP) |
+| --- | ---: | ---: |
+| float32 | 1.223e-6 | 1.160e-5 |
+| float64 | 1.480e-11 | 3.920e-11 |
+
+Finite differences are approximations. Rounding of the output can erase
+a real derivative even when input perturbations are representable.
+For a new simulation, test several step sizes and directions against a
+manufactured solution or an independently derived sensitivity. Supply
+explicit derivative rules when accuracy matters. Inspect `gradcheck`'s
+note to see whether it used finite differences on both sides.

@@ -109,10 +109,13 @@ CONSUMERS = {
 def _check(vals, grads, d):
     rv = ref_values(d["x"], d["y"])
     rg = ref_vjp(d["x"], d["y"], d["c1"], d["c2"])
+    assert len(vals) == len(grads) == 2
     for got, want in zip(vals, rv):
-        np.testing.assert_allclose(np.asarray(got).reshape(np.shape(want)), want, rtol=RTOL, atol=ATOL)
+        assert np.shape(got) == np.shape(want)
+        np.testing.assert_allclose(np.asarray(got), want, rtol=RTOL, atol=ATOL)
     for got, want in zip(grads, rg):
-        np.testing.assert_allclose(np.asarray(got).reshape(np.shape(want)), want, rtol=RTOL, atol=ATOL)
+        assert np.shape(got) == np.shape(want)
+        np.testing.assert_allclose(np.asarray(got), want, rtol=RTOL, atol=ATOL)
 
 
 @pytest.mark.parametrize("consumer", list(CONSUMERS))
