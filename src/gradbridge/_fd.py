@@ -75,15 +75,59 @@ def fd_jvp(fn: DiffFunction, *xs, tangents, eps=None):
     """Central-difference JVP: directional derivative of ``fn`` along ``tangents``."""
     xs = [np.asarray(_convert.to_numpy(x)) for x in xs]
     ts = [np.asarray(_convert.to_numpy(t), dtype=np.float64) for t in tangents]
-    dtype = next((x.dtype for x in xs if np.issubdtype(x.dtype, np.floating)), np.dtype("float64"))
     if len(ts) != len(xs) or any(t.shape != x.shape for x, t in zip(xs, ts)):
         raise ValueError("expected one matching tangent per input")
-    e = default_eps(dtype) if eps is None else validate_eps(eps)
-    plus = _eval_np(fn, [x + e * t if np.issubdtype(x.dtype, np.floating) else x for x, t in zip(xs, ts)])
-    minus = _eval_np(fn, [x - e * t if np.issubdtype(x.dtype, np.floating) else x for x, t in zip(xs, ts)])
-    if len(plus) != len(minus) or any(p.shape != m.shape for p, m in zip(plus, minus)):
-        raise ValueError("output structure changed during finite differences")
-    return tuple(((p - m) / (2 * e)).astype(dtype) for p, m in zip(plus, minus))
+    active = [(x, t) for x, t in zip(xs, ts) if np.issubdtype(x.dtype, np.floating)]
+    if not active:
+        raise ValueError("directional differences require a floating-point input")
+
+    # Scale a single step along the whole direction so a large primal or a
+    # small tangent does not round away the perturbation. Keep the original
+    # input dtype: promoting it could select an entirely different function.
+    precision = max(np.finfo(x.dtype).eps for x, t in active)
+    fourth = eps is None and precision >= np.finfo(np.float32).eps
+    if eps is None:
+        rate = max(np.max(np.abs(t) / np.maximum(1., np.abs(x)), initial=0.) for x, t in active)
+        h = float(precision) ** (0.2 if fourth else 1 / 3) / (float(rate) or 1.)
+    else:
+        h = validate_eps(eps)
+
+    def sample(step):
+        args = []
+        for x, t in zip(xs, ts):
+            if not np.issubdtype(x.dtype, np.floating):
+                args.append(x)
+                continue
+            shifted = np.asarray(x + step * t, dtype=x.dtype)
+            if not np.isfinite(shifted).all() or np.any((t != 0) & (shifted == x)):
+                raise ValueError("invalid directional perturbation; adjust eps or use a wider dtype")
+            args.append(shifted)
+        return [np.array(_convert.to_numpy(o), copy=True) for o in fn.eval(*args)]
+
+    plus = sample(h)
+
+    def checked(step):
+        values = sample(step)
+        if len(plus) != len(values) or any(
+            p.shape != v.shape or p.dtype != v.dtype for p, v in zip(plus, values)
+        ):
+            raise ValueError("output structure changed during finite differences")
+        return values
+
+    minus = checked(-h)
+    if fourth:
+        # A wider stencil allows a larger step at low precision, reducing
+        # cancellation while eliminating the leading O(h**2) error.
+        far_plus, far_minus = checked(2 * h), checked(-2 * h)
+    result = []
+    for i, (p, m) in enumerate(zip(plus, minus)):
+        if not np.issubdtype(p.dtype, np.floating):
+            raise TypeError("numerical JVP requires real floating-point outputs")
+        diff = p.astype(np.float64) - m
+        if fourth:
+            diff = (8 * diff - (far_plus[i].astype(np.float64) - far_minus[i])) / 6
+        result.append((diff / (2 * h)).astype(p.dtype))
+    return tuple(result)
 
 
 def fd_vjp_function(fn: DiffFunction, eps=None) -> DiffFunction:

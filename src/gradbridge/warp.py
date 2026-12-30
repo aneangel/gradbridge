@@ -109,7 +109,7 @@ class _Graph:
 
     def __init__(self, wxs, tape, outs, fwd):
         self.wxs, self.tape, self.outs, self.fwd = wxs, tape, outs, fwd
-        self.cts = [wp.empty_like(o, requires_grad=False) for o in outs]
+        self.cts = {o: wp.empty_like(o, requires_grad=False) for o in dict.fromkeys(outs)}
         self.bwd = _NOT_CAPTURED
         self._ranges = _UNSET
 
@@ -322,14 +322,36 @@ def from_warp(
         _LIVE_RESIDUALS.append(weakref.ref(res))
         return tuple(wp.clone(o, requires_grad=False) for o in g.outs), res
 
+    def _output_seeds(outs, cts, buffers=None):
+        # Warp accepts one seed per array. A repeated output contributes once
+        # per occurrence. Never accumulate into a caller-owned cotangent.
+        if len(outs) != len(cts):
+            raise ValueError(f"{name}: expected {len(outs)} output cotangents, got {len(cts)}")
+        seeds = {}
+        for o, c in zip(outs, cts):
+            seed = _convert.to_warp(c, dtype=o.dtype, device=o.device)
+            if seed.shape != o.shape:
+                raise ValueError(f"{name}: cotangent shape {seed.shape} differs from output shape {o.shape}")
+            if o in seeds:
+                if buffers is None:
+                    seeds[o] = wp.clone(seeds[o], requires_grad=False)
+                if o.size:
+                    wp.launch(_accumulate, dim=o.size, inputs=[seeds[o].flatten(), seed.flatten()], device=o.device)
+            elif buffers is None:
+                seeds[o] = seed
+            else:
+                seeds[o] = buffers[o]
+                wp.copy(seeds[o], seed)
+        return seeds
+
     def _replay_bwd(g, cts):
-        for dst, c, o in zip(g.cts, cts, g.outs):
-            wp.copy(dst, _convert.to_warp(c, dtype=o.dtype, device=o.device))
+        # Populate fixed addresses before capture/replay, including duplicate sums.
+        _output_seeds(g.outs, cts, g.cts)
         if g.bwd:
             wp.capture_launch(g.bwd)
         else:
             _zero_gradients(g.tape)
-            g.tape.backward(grads=dict(zip(g.outs, g.cts)))
+            g.tape.backward(grads=g.cts)
             if g.bwd is _NOT_CAPTURED:
                 # Captured after a backward, so tape.gradients also lists the temporary adjoints
                 # that backward allocated, and the recorded zero() clears all of them.
@@ -338,7 +360,7 @@ def from_warp(
                     try:
                         with wp.ScopedCapture(device=g.wxs[0].device, force_module_load=False) as cap:
                             g.tape.zero()
-                            g.tape.backward(grads=dict(zip(g.outs, g.cts)))
+                            g.tape.backward(grads=g.cts)
                         g.bwd = cap.graph
                     except Exception as e:
                         _warn_capture(name, f"capturing the backward failed ({type(e).__name__}: {str(e)[:200]})")
@@ -397,7 +419,7 @@ def from_warp(
         tape, wxs, outs = res.tape, res.wxs, res.outs
         # Outputs always own a .grad here, so Tape.backward copies the cotangents into it
         # instead of adopting the caller's arrays as .grad (which tape.zero() would then wipe).
-        grads = {o: _convert.to_warp(c, dtype=o.dtype, device=o.device) for o, c in zip(outs, cts)}
+        grads = _output_seeds(outs, cts)
         _zero_gradients(tape)
         tape.backward(grads=grads)
         # Clone: recorded adjoint launches keep pointing at these buffers, so a reuse of this

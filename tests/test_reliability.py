@@ -136,3 +136,27 @@ def test_finite_difference_seeds_must_match():
         f.vjp(x, cotangents=(x, x[:, None]))
     with pytest.raises(ValueError, match="tangent"):
         f.jvp(x, tangents=x[:, None])
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+def test_jvp_respects_source_and_each_output_dtype(dtype):
+    x = np.array([2., -3.], dtype=dtype)
+
+    def model(a):
+        assert a.dtype == dtype
+        return a**2, a.astype(np.float64) * 3
+
+    first, second = gb.to_numpy(gb.from_numpy(model)).jvp(x, tangents=np.ones_like(x))
+    assert first.dtype == dtype and second.dtype == np.float64
+    tol = 0.01 if dtype == np.float16 else 2e-5
+    np.testing.assert_allclose(first, 2 * x, rtol=tol)
+    np.testing.assert_allclose(second, 3., rtol=tol)
+
+
+def test_jvp_large_inputs_and_unrepresentable_step():
+    x = np.array([1.e15])
+    f = gb.to_numpy(gb.from_numpy(lambda a: a))
+    np.testing.assert_allclose(f.jvp(x, tangents=np.ones_like(x)), 1.)
+    tiny = gb.to_numpy(gb.from_numpy(lambda a: a, fd_eps=1.e-10))
+    with pytest.raises(ValueError, match="eps"):
+        tiny.jvp(x, tangents=np.ones_like(x))
