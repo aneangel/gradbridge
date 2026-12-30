@@ -726,3 +726,56 @@ def test_warp_storage_release_waits_for_last_torch_alias(monkeypatch):
         assert release in waits
     side.synchronize()
     assert result.item() == 1024
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("case", ["solve", "springs", "pendulum"])
+def test_solver_vjp(framework, dtype, case):
+    require_gpu(framework)
+    op = gb.solver_vjp(case, framework)
+    if framework == "jax":
+        op = jax.jit(op)
+
+    def run(*args):
+        if framework == "jax":
+            inputs = [jax.device_put(t, gpu_device()) for t in args]
+            return tuple(map(np.asarray, op(*inputs)))
+        inputs = [torch.tensor(t, device="cuda") for t in args]
+        return tuple(t.cpu().numpy() for t in op(*inputs))
+
+    rng = np.random.default_rng(78)
+    for _ in range(2):
+        if case == "pendulum":
+            a = rng.uniform(-0.5, 0.5, 513).astype(dtype)
+            b, w = rng.normal(size=(2, 513)).astype(dtype)
+        else:
+            a = rng.normal(size=(3, 16, 16)) / 60
+            if case == "solve":
+                a += np.eye(16)
+            a = a.astype(dtype)
+            b, w = rng.normal(size=(2, 3, 2, 16)).astype(dtype).swapaxes(2, 3)
+        values = run(a, b, w)
+        ar, br, wr = (t.astype("f8") for t in (a, b, w))
+        if case == "pendulum":
+            x = br
+            for _ in range(64):
+                x = br - ar * np.sin(x)
+            v = wr / (1 + ar * np.cos(x))
+            g = -v * np.sin(x)
+        else:
+            matrix = ar if case == "solve" else np.eye(16) - ar
+            x = np.linalg.solve(matrix, br)
+            v = np.linalg.solve(matrix.swapaxes(1, 2), wr)
+            g = v @ x.swapaxes(1, 2)
+            if case == "solve":
+                g = -g
+        for actual, expected in zip(values, (x, g, v), strict=True):
+            assert actual.dtype == dtype
+            np.testing.assert_allclose(actual, expected, **TOLS[dtype])
+    a[0] = 1
+    for value in run(a, b, w):
+        assert np.isnan(value[0]).all()
+        assert np.isfinite(value[1:]).all()
+    with pytest.raises(ValueError, match="matching"):
+        run(a, b, w[:-1])

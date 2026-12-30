@@ -53,7 +53,7 @@ CALLBACK_TYPE = ctypes.CFUNCTYPE(
 )
 
 
-def build(source: Path, tag: str, version: str, flags: list) -> Path:
+def build(source: Path, tag: str, version: str, flags: list, *, nvcc=None) -> Path:
     """Compile ``source`` into a shared library, cached by source, framework version and flags."""
     key = hashlib.sha256((source.read_text() + version + " ".join(flags)).encode()).hexdigest()[:16]
     cache = Path(os.environ.get("GRADBRIDGE_CACHE_DIR", Path.home() / ".cache" / "gradbridge"))
@@ -62,7 +62,9 @@ def build(source: Path, tag: str, version: str, flags: list) -> Path:
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(f".{os.getpid()}.tmp")
-    cmd = [os.environ.get("CXX", "g++"), "-O2", "-shared", "-fPIC", str(source), "-o", str(tmp), *flags]
+    compiler = nvcc or os.environ.get("CXX", "g++")
+    pic = "-Xcompiler=-fPIC" if nvcc else "-fPIC"
+    cmd = [compiler, "-O2", "-shared", pic, str(source), "-o", str(tmp), *flags]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"compiling {source.name} failed:\n{result.stderr[-2000:]}")

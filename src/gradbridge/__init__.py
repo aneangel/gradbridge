@@ -24,6 +24,7 @@ __version__ = "0.3.0"
 
 __all__ = [
     "DiffFunction",
+    "solver_vjp",
     "Spec",
     "MaxOrderError",
     "HostCopyWarning",
@@ -45,6 +46,13 @@ __all__ = [
     "GradcheckReport",
     "CompareReport",
 ]
+
+
+def solver_vjp(problem, framework):
+    """Build a fused CUDA solution and VJP. See :func:`gradbridge.solvers.solver_vjp`."""
+    from .solvers import solver_vjp as _f
+
+    return _f(problem, framework)
 
 
 def from_torch(fn, **kwargs):
