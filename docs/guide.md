@@ -204,6 +204,58 @@ gradients before switching. Compiler fusion and floating-point operation
 ordering can affect other functions. Include tracing and compilation costs
 when measuring a short run.
 
+## Fused CUDA solution and pullback
+
+Use `gb.solver_vjp(problem, framework)` when you already have the output
+cotangent W and want a solution and its two first-order input gradients.
+The callable returns `(X, dA, dB)` for the scalar inner product of W and X.
+It is an explicit VJP. PyTorch returns detached results and JAX has no
+additional differentiation rule. Use the ordinary adapters when the loss
+must first inspect X, or when you need higher-order derivatives.
+
+```python
+import torch
+import jax
+import gradbridge as gb
+
+torch_solve = torch.compile(gb.solver_vjp("solve", "torch"), fullgraph=True, dynamic=False)
+a = torch.eye(16, device="cuda").repeat(256, 1, 1)
+b = torch.randn(256, 16, 2, device="cuda")
+w = torch.randn_like(b)
+x, da, db = torch_solve(a, b, w)
+
+jax_solve = jax.jit(gb.solver_vjp("solve", "jax"))
+x_j, da_j, db_j = jax_solve(*(jax.dlpack.from_dlpack(t) for t in (a, b, w)))
+```
+
+| Problem | Equation | Domain |
+|---|---|---|
+| `solve` | AX = B | A strictly row diagonally dominant |
+| `springs` | (I − A)X = B | I − A strictly row diagonally dominant |
+| `pendulum` | X + A sin(X) = B | Elementwise, absolute A ≤ 0.5 |
+
+For the two linear problems, A has shape (batch, 16, 16) and B and W have
+shape (batch, 16, 2). One CUDA block factors the matrix once without
+pivoting and uses the factors for both X and the transposed solve for dB.
+No factors persist across calls. For the pendulum all shapes match.
+Each thread performs Newton updates, checks the residual and evaluates
+the implicit derivative. These are derivatives of the converged equations.
+Keep fixed-step differentiation when the iteration count is part of the model.
+
+Use finite, well-conditioned inputs. Failed diagonal dominance, out-of-range
+coefficients and failed Newton checks yield NaNs for the affected system or
+element. Check finiteness and conditioning separately. The batch or element
+count must be between 1 and 8,388,607. B and W must share FP32 or FP64.
+A can match them or use FP16 or BF16, in which case dA is rounded to the same
+storage precision. Enable JAX x64 for double precision.
+
+The first factory call builds a cached shared library. Use Linux with
+a CUDA toolkit including `nvcc` on PATH, a compatible C++ compiler and
+CUDA builds of the desired framework. The PyTorch binding uses C++20.
+Set `NVCC` to override the CUDA compiler and `CUDA_HOME` for PyTorch headers.
+The two bindings share the CUDA implementation. Each operates on arrays
+already in its own framework. No framework transfer is included in the solve.
+
 ## Repeated PyTorch callbacks on CUDA
 
 For a pure PyTorch computation called many times from JAX or TensorFlow,

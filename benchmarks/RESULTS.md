@@ -1,5 +1,99 @@
 # gradbridge benchmarks
 
+## Implicit CUDA solvers on the RTX 5090
+
+Tested 30 December 2026 at `69891e4` with driver 620.70.10, JAX 0.12.0.1
+and PyTorch 2.15.0+cu132. The [solver API](../docs/guide.md#fused-cuda-solution-and-pullback)
+returns the solution and both vector-Jacobian products given a cotangent.
+Each framework calls the shared CUDA kernel on its own stream. Timings
+exclude cross-framework transfers, library builds, compilation and warmup.
+
+Across seeds 53 and 137, Gradbridge beat both native baselines for all
+32 linear and spring comparisons. Relative to optimized native implicit
+code the speedup was 1.58–2.35× for JAX and 2.65–4.08× for PyTorch.
+Pendulum timings overlapped optimized JAX across runs. Optimized PyTorch
+won every pendulum comparison against Gradbridge. Use that path for this
+workload on PyTorch when speed is the priority.
+
+Strict validation passed 723 GPU tests with zero skips and recovered
+spring stiffness 4.0. CPU validation passed 328 tests with 395 GPU skips.
+
+Each number is the median **microseconds per synchronized solution and
+two-input VJP** over 24 rounds of 30 calls for seed 53. Method order
+rotates and reverses. Compare within each framework. JAX uses
+`jax.jit` and blocks on the result. PyTorch uses
+`torch.compile(fullgraph=True, dynamic=False)` and device synchronization.
+Both use highest matmul precision.
+
+- **AD** uses native autodiff on the direct solve or on 12 fixed-point
+  iterations, as in the earlier physics benchmark. The two iterative AD
+  baselines differentiate a finite trajectory.
+- **Implicit** is the more direct comparison. Hand-written native code
+  reuses a single pivoted LU for X and the transposed adjoint or uses
+  Newton iteration with analytic gradients. The full VJP is compiled.
+- **GB** fuses the solution and implicit VJP with a specialized unpivoted
+  LU or Newton kernel. Both optimized methods solve the same equations.
+  Each call recomputes factors and reuses them only within that call.
+
+| Problem | A storage | JAX AD | JAX implicit | JAX GB | Torch AD | Torch implicit | Torch GB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| solve | FP32 | 127.4 | 128.4 | 62.5 | 354.0 | 120.6 | 29.8 |
+| solve | FP64 | 166.0 | 166.1 | 93.5 | 353.8 | 134.1 | 50.6 |
+| solve | FP16 | 123.0 | 121.5 | 62.5 | 351.4 | 125.1 | 39.3 |
+| solve | BF16 | 125.1 | 122.8 | 77.7 | 336.2 | 125.3 | 39.6 |
+| springs | FP32 | 96.1 | 127.5 | 70.0 | 470.9 | 122.0 | 30.2 |
+| springs | FP64 | 126.4 | 168.8 | 90.1 | 499.1 | 138.9 | 50.8 |
+| springs | FP16 | 87.3 | 126.9 | 68.5 | 446.6 | 125.9 | 40.6 |
+| springs | BF16 | 90.2 | 124.8 | 59.4 | 466.4 | 126.2 | 40.3 |
+| pendulum | FP32 | 52.3 | 51.6 | 49.9 | 129.1 | 23.5 | 30.3 |
+| pendulum | FP64 | 168.3 | 113.1 | 109.8 | 549.6 | 68.4 | 73.6 |
+| pendulum | FP16 | 56.0 | 53.0 | 56.7 | 139.3 | 23.5 | 40.0 |
+| pendulum | BF16 | 59.4 | 58.8 | 57.0 | 132.7 | 23.5 | 39.4 |
+
+The linear workloads use 256 systems of size 16 with two RHS. For the
+spring problem the kernel forms I − A directly. Both workloads are well
+conditioned and strictly row diagonally dominant. A general dense solver
+supports a wider range of matrices. The pendulum workload uses 131,072
+independent scalar equations with coefficients in [0.02, 0.15]. Both
+optimized methods use three FP32 or four FP64 Newton updates on these
+inputs. Gradbridge also checks the domain and final residual. The native
+baseline assumes valid inputs.
+
+### Accuracy against independent references
+
+NumPy FP64 solves provide the value and transposed adjoint. The nonlinear
+reference uses 32 fixed-point updates and the analytic implicit derivative.
+A separate finite-step reference checks each AD baseline. The benchmark
+gates every solution and both VJPs on finiteness, dtype, CUDA placement
+and relative L2 error for the inputs represented in memory. Thresholds
+are 2e-12 in FP64 and 5e-6 in FP32. The coefficient gradient of a mixed
+case uses the storage dtype's machine epsilon as its threshold.
+
+Worst relative errors for Gradbridge across the three problems and both
+consumers at seed 53 follow. The original column includes quantization
+of the coefficients, RHS and cotangent from their FP64 source values.
+
+| Storage | Value, rounded inputs | dA, rounded inputs | dB, rounded inputs | Worst gradient, original |
+|---|---:|---:|---:|---:|
+| FP32 | 6.34e-8 | 9.61e-8 | 6.29e-8 | 1.03e-7 |
+| FP64 | 7.06e-17 | 1.47e-16 | 9.90e-17 | 1.47e-16 |
+| FP16 mixed | 5.47e-8 | 2.08e-4 | 5.35e-8 | 4.34e-4 |
+| BF16 mixed | 5.48e-8 | 1.67e-3 | 5.32e-8 | 3.56e-3 |
+
+Mixed runs use FP32 computation with lower precision A and dA. Timings
+include the casts. The implicit kernels change operation order and can
+differ from native by rounding. Neither the benchmark nor the API assumes
+that an implicit gradient can replace a fixed-step derivative in general.
+
+With CUDA-enabled JAX and PyTorch and the compiler toolchains installed,
+run from the repository root.
+
+```sh
+export PYTHONPATH=src:. XLA_PYTHON_CLIENT_PREALLOCATE=false
+python -m benchmarks.bench_implicit run.jsonl --seed 53
+python -m benchmarks.bench_implicit repeat.jsonl --seed 137
+```
+
 ## Reductions, matrices and physics on the RTX 5090
 
 On 30 December 2026 at `ed08e66`, the median of the 20 ratios of
