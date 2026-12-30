@@ -616,9 +616,9 @@ def to_torch(fn, *, cache_residuals: Optional[bool] = None, native: bool = False
     Calls without reverse-mode gradients (including ``torch.no_grad()``) skip
     building the source's backward state.
 
-    With ``native=True``, lower a pure elementwise JAX function to PyTorch
-    before calling ``torch.compile``. Pass a tuple of FP32 or FP64 PyTorch
-    tensors as ``example_inputs`` to fix the shapes and dtype.
+    With ``native=True``, lower a pure tensor JAX function to PyTorch
+    before calling ``torch.compile``. Pass a tuple of floating-point PyTorch
+    tensors as ``example_inputs`` to fix the shapes and dtypes.
     """
     dfn = as_diff_function(fn)
     if native:

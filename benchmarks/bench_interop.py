@@ -14,7 +14,6 @@ import torch
 import jax
 import jax.numpy as jnp
 import numpy as np
-import wrap_torch2jax
 
 import gradbridge as gb
 
@@ -61,6 +60,8 @@ def jax_step(fn, x, y, c):
 
 
 def methods(direction, tfun, jfun, args):
+    import wrap_torch2jax
+
     x, y, c = (torch.tensor(a, device="cuda") for a in args)
     if direction == "torch_to_jax":
         inputs = tuple(jax.device_put(a) for a in args)

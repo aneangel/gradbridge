@@ -349,9 +349,9 @@ def to_jax(fn, *, mode: str = "vjp", native: bool = False, example_inputs=None) 
     ``mode="jvp"``: forward mode -- ``jax.jvp``, ``jax.jacfwd``.
     Both work under ``jax.jit`` and ``jax.vmap``.
 
-    With ``native=True``, export a pure elementwise PyTorch function as JAX
-    expressions supporting both AD modes. Pass a tuple of FP32 or FP64
-    PyTorch tensors as ``example_inputs`` to fix the shapes and dtype.
+    With ``native=True``, export a pure tensor PyTorch function as JAX
+    expressions supporting both AD modes. Pass a tuple of floating-point
+    PyTorch tensors as ``example_inputs`` to fix the shapes and dtypes.
     """
     dfn = as_diff_function(fn)
     if native and mode in ("vjp", "jvp"):

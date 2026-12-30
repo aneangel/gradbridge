@@ -433,13 +433,109 @@ def test_native_elementwise_higher_derivatives_and_signature(consumer):
 
 def test_native_lowering_rejects_unsupported_semantics():
     examples = (torch.ones(3),)
-    for fn in (lambda x: x.detach() * x, lambda x: x.sum(), lambda x: (x, [x * x])):
+    for fn in (lambda x: x.detach() * x, lambda x: x.amax(), lambda x: (x, [x * x])):
         with pytest.raises(ValueError, match="unsupported|flat"):
             gb.to_jax(gb.from_torch(fn), native=True, example_inputs=examples)
-    for fn in (jax.lax.stop_gradient, jnp.sum, lambda x: x ** 3):
+    for fn in (jax.lax.stop_gradient, jnp.max, lambda x: x ** 3):
         with pytest.raises(ValueError, match="unsupported"):
             gb.to_torch(gb.from_jax(fn), native=True, example_inputs=examples)
     with pytest.raises(ValueError, match="example_inputs"):
         gb.to_torch(gb.from_jax(jnp.sin), native=True)
-    with pytest.raises(TypeError, match="float32 or float64"):
-        gb.to_jax(gb.from_torch(torch.sin), native=True, example_inputs=(torch.ones(3).half(),))
+    with pytest.raises(TypeError, match="floating-point"):
+        gb.to_jax(gb.from_torch(torch.sin), native=True, example_inputs=(torch.ones(3).long(),))
+
+
+@pytest.mark.parametrize("consumer", ["torch", "jax"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("storage", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_native_batched_solve(device, consumer, storage):
+    _require(device, "torch", "jax")
+    dtype = torch.float64 if storage == torch.float64 else torch.float32
+    examples = (
+        torch.empty(2, 3, 3, device=device, dtype=storage),
+        torch.empty(2, 3, 2, device=device, dtype=dtype),
+    )
+    if consumer == "jax":
+        source = gb.from_torch(lambda a, b: torch.linalg.solve(a.to(dtype), b))
+        op = gb.to_jax(source, native=True, example_inputs=examples)
+        target = jax.devices("gpu" if device == "cuda" else "cpu")[0]
+
+        @jax.jit
+        def run(a, b, w):
+            out, pull = jax.vjp(op, a, b)
+            return out, *pull(w)
+    else:
+        source = gb.from_jax(lambda a, b: jnp.linalg.solve(a.astype(b.dtype), b))
+        op = gb.to_torch(source, native=True, example_inputs=examples)
+
+    rng = np.random.default_rng(58)
+    for _ in range(2):
+        a = torch.tensor(np.eye(3) + rng.normal(size=(2, 3, 3)) / 9, dtype=storage)
+        b, w = torch.tensor(rng.normal(size=(2, 2, 3, 2)), dtype=dtype)
+        if consumer == "jax":
+            inputs = [
+                jax.device_put(t.double().numpy(), target).astype(str(t.dtype).split(".")[-1])
+                for t in (a, b, w)
+            ]
+            values = tuple(np.asarray(t, dtype=np.float64) for t in run(*inputs))
+        else:
+            x, y = (t.to(device).requires_grad_() for t in (a, b))
+            out = op(x, y)
+            values = tuple(
+                t.detach().double().cpu().numpy()
+                for t in (out, *torch.autograd.grad(out, (x, y), w.to(device)))
+            )
+        ar, br, wr = (t.detach().double().numpy() for t in (a, b, w))
+        solution = np.linalg.solve(ar, br)
+        v = np.linalg.solve(ar.swapaxes(-1, -2), wr)
+        for actual, expected, dt in zip(
+            values, (solution, -v @ solution.swapaxes(-1, -2), v), (dtype, storage, dtype), strict=True
+        ):
+            tol = max(torch.finfo(dt).eps, 1e-12 if dtype == torch.float64 else 2e-6)
+            np.testing.assert_allclose(actual, expected, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("consumer", ["torch", "jax"])
+def test_native_fixed_iterations_and_reductions(consumer):
+    examples = (torch.eye(3, dtype=torch.float64) / 8, torch.ones(3, 2, dtype=torch.float64))
+
+    def steps(a, b):
+        x = b
+        for _ in range(4):
+            x = b + a.mT @ x
+        return x.mean(-1, keepdim=True).square().sum()
+
+    def scan(a, b):
+        x, _ = jax.lax.scan(lambda x, _: (b + a.mT @ x, None), b, None, length=4)
+        return jnp.square(jnp.mean(x, -1, keepdims=True)).sum()
+
+    if consumer == "torch":
+        op = gb.to_torch(gb.from_jax(scan), native=True, example_inputs=examples)
+        run = torch.func.grad_and_value(op, argnums=(0, 1))
+    else:
+        op = gb.to_jax(gb.from_torch(steps), native=True, example_inputs=examples)
+        run = jax.jit(jax.value_and_grad(op, argnums=(0, 1)))
+    for scale in (0.1, -0.3):
+        a = torch.arange(9, dtype=torch.float64).reshape(3, 3) * scale / 10
+        b = torch.arange(6, dtype=torch.float64).reshape(3, 2) + scale
+        grads, ref = torch.func.grad_and_value(steps, argnums=(0, 1))(a, b)
+        if consumer == "torch":
+            actual, value = run(a, b)
+        else:
+            value, actual = run(jnp.asarray(a.numpy()), jnp.asarray(b.numpy()))
+        for x, y in zip((value, *actual), (ref, *grads), strict=True):
+            np.testing.assert_allclose(x, y, atol=1e-12, rtol=1e-12)
+
+
+def test_native_solver_rejections():
+    examples = (torch.eye(3), torch.ones(3))
+
+    @jax.jit
+    def solve(a, b):
+        return a @ b
+
+    with pytest.raises(ValueError, match="unsupported"):
+        gb.to_torch(gb.from_jax(solve), native=True, example_inputs=examples)
+    with pytest.raises(ValueError, match="carry-only"):
+        source = gb.from_jax(lambda a, b: jax.lax.scan(lambda x, y: (x + y, None), b, a)[0])
+        gb.to_torch(source, native=True, example_inputs=examples)
