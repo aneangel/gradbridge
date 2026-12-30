@@ -204,7 +204,25 @@ the forward under the same reconstruction requirement.
 
 ## Validation
 
-**505 tests passed, zero skipped**, across CPU and the RTX 5090, with unexpected host-copy
+For a small end-to-end check, install the Torch and Warp extras from this checkout
+and run the [spring identification example](examples/spring_identification.py).
+
+```bash
+python -m pip install -e ".[torch,warp]"
+python examples/spring_identification.py
+```
+
+PyTorch fits a unit-mass spring's stiffness from a synthetic position after ten
+backward Euler steps in Warp. Each update compares the position and its gradient
+to an independent closed-form solution of the discrete dynamics. Starting at 2,
+the estimate should reach 4. The default is CPU. Pass `--device cuda` on a compatible GPU.
+
+For your own models, see [checking gradients](docs/guide.md#check-gradients-the-same-way-everywhere).
+TensorFlow 2.22.1 failed to import with NumPy 2.6.0 in our Linux CPU check.
+The `tf` and `all` extras currently constrain NumPy below 2.6. Other extras
+do not impose that upper bound.
+
+**Earlier validation campaign** — 505 tests passed, zero skipped, across CPU and the RTX 5090, with unexpected host-copy
 warnings treated as errors. Coverage includes reverse mode, forward mode, mixed derivatives,
 batching, compiled reverse/forward mode and CUDA graph replay. The limitation audit added
 **71 regression checks**, including GPU pointer identity, native TensorFlow XLA export and

@@ -316,6 +316,23 @@ gradcheck 'F_numpy' (order 1): PASSED
       1  (3,)              5.374e-12    4.717e-11  yes
 ```
 
+### Interpreting the result
+
+- Start with a deterministic function, small FP64 arrays and a known derivative.
+  One run samples one output cotangent. Try several inputs and seeds, including
+  cases close to physical or numerical boundaries. A pass applies only to the sampled checks.
+- Use real arrays with at least one nonempty floating input and output.
+  Invalid inputs or step sizes raise errors. Nonfinite values, missing or extra
+  gradients and wrong gradient shapes fail validation. `raise_on_fail=True`
+  turns a failed gradcheck report into an assertion. A source error still propagates.
+- Check `report.note` when using NumPy. If the VJP itself uses finite differences,
+  both sides can agree despite a bad approximation. Supply an independent VJP or
+  compare against an analytical result. Vary `eps` and look for a stable range.
+  The reverse-mode fallback rejects perturbations that round back to the original input.
+- The checks temporarily suppress gradbridge's accumulation into captured PyTorch
+  parameters. Ordinary bridged training still accumulates gradients. Custom side
+  effects such as random sampling or running-statistics updates remain your responsibility.
+
 ## Join the protocol from your own library
 
 Any object with a `__gradbridge__()` method returning a `gb.DiffFunction` works with every

@@ -33,9 +33,10 @@ Benchmarks = "https://github.com/aneangel/gradbridge/blob/main/benchmarks/RESULT
 [project.optional-dependencies]
 torch = ["torch>=2.4"]
 jax = ["jax>=0.4.31"]
-tf = ["tensorflow>=2.15"]
+# TensorFlow 2.22 expects a writable np.issubdtype (a builtin since NumPy 2.6).
+tf = ["numpy<2.6", "tensorflow>=2.15"]
 warp = ["warp-lang>=1.5"]
-all = ["torch>=2.4", "jax>=0.4.31", "tensorflow>=2.15", "warp-lang>=1.5"]
+all = ["numpy<2.6", "torch>=2.4", "jax>=0.4.31", "tensorflow>=2.15", "warp-lang>=1.5"]
 test = ["pytest>=7"]
 downstream = ["scipy>=1.11", "torchdiffeq>=0.2.5", "diffrax>=0.6", "newton>=1.0"]
 
