@@ -204,6 +204,10 @@ the forward under the same reconstruction requirement.
 
 ## Validation
 
+For the full [RTX 5090 validation suite](docs/validation.md), run
+`python validate_5090.py` in a configured GPU environment. It checks four
+frameworks, runs all tests, rejects skipped coverage and verifies the CUDA spring fit.
+
 For a small end-to-end check, install the Torch and Warp extras from this checkout
 and run the [spring identification example](examples/spring_identification.py).
 

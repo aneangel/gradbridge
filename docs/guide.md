@@ -275,7 +275,15 @@ output_tangent = numpy_f.jvp(x, tangents=np.ones_like(x))
 ```
 
 Without `vjp=`, the first VJP evaluation warns and uses finite differences. Without `jvp=`,
-JVPs use directional finite differences. Plain callable rules do not automatically acquire
+JVPs use directional finite differences. Samples preserve the input dtypes and each
+derivative uses its output's dtype. The default uses four evaluations for float16
+or float32 inputs and two for float64. The step scales with the inputs and direction.
+An explicit `fd_eps=` selects a two-sample central difference with that step.
+If a nonzero perturbation rounds away, adjust the step or provide an analytic
+`jvp=`. Near discontinuities or domain boundaries even representable steps can
+give misleading derivatives.
+
+Plain callable rules do not automatically acquire
 exact higher derivatives: pass a differentiable `DiffFunction` as the rule for that support.
 NumPy/SciPy computation stays on the CPU even when called from GPU tensors; the consumer
 returns results and derivatives to its device.

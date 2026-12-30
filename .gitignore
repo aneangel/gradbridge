@@ -6,3 +6,5 @@ dist/
 *.so
 .cache/
 .venv/
+
+/validation-results/
