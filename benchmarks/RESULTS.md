@@ -1,5 +1,82 @@
 # gradbridge benchmarks
 
+## Native compilation on the RTX 5090
+
+The strict RTX 5090 validation passed 692 tests with zero skips and
+recovered stiffness 4.0. The CPU run passed 317 tests with 375 GPU skips.
+
+Tested 30 December 2026 on one RTX 5090, driver 620.70.10, PyTorch
+2.15.0+cu132, JAX 0.12.0.1 and Python 3.12.12. The initial profile was
+taken at `716ff06`. Commit `c899dd9` compares the existing bridge and
+the new opt-in paths in the same process. See the [usage and supported
+operations](../docs/guide.md#compile-elementwise-arithmetic-in-the-consumer).
+
+The table reports **microseconds per synchronized forward and reverse
+step**. The PyTorch source previously used CUDA graph replay in JAX.
+The JAX source previously used DLPack and a PyTorch autograd wrapper.
+Native means the same function written in the receiving framework, using
+`jax.jit` or `torch.compile(fullgraph=True, dynamic=False)`. Lowered means
+the consumer compiles the translated graph with the same settings.
+
+| Source → consumer | Workload | Elements | Previous | Lowered | Native | Speedup over previous |
+|---|---|---:|---:|---:|---:|---:|
+| Torch → JAX | Sine product | 1,024 | 263.7 | 51.2 | 50.2 | 5.15× |
+| Torch → JAX | Sine product | 1,048,576 | 267.8 | 55.4 | 54.4 | 4.83× |
+| Torch → JAX | Oscillator | 1,024 | 536.0 | 53.1 | 55.3 | 10.10× |
+| Torch → JAX | Oscillator | 1,048,576 | 1,204.5 | 62.9 | 56.3 | 19.14× |
+| JAX → Torch | Sine product | 1,024 | 568.0 | 139.0 | 128.8 | 4.09× |
+| JAX → Torch | Sine product | 1,048,576 | 566.1 | 172.9 | 166.8 | 3.27× |
+| JAX → Torch | Oscillator | 1,024 | 697.4 | 131.5 | 130.5 | 5.31× |
+| JAX → Torch | Oscillator | 1,048,576 | 691.1 | 132.3 | 129.0 | 5.22× |
+
+Each time is the median of 20 round means with 20 repetitions each.
+Method order rotates and reverses between cycles. Lowering won every
+paired round against the previous bridge. Its median latency ranged from
+3.9% below to 11.8% above compiled native. Small differences around
+parity can include timing noise. The measurements exclude the one-time
+translation, compilation and warmup costs. They do not predict time to
+first result, performance of arbitrary solvers or other devices.
+
+### Where time went
+
+Nsight Systems with CUDA graph node tracing recorded 415 kernels and eight
+copies totaling 32 MiB per million-element oscillator call from JAX into
+PyTorch. Lowering reduced that to two kernels and zero recorded copies.
+In the reverse direction, both paths used two kernels. CPU profiling
+showed repeated framework conversions on the original path. Lowering
+removed the per-call DLPack exchange, and the recorded copies dropped from
+64 four-byte transfers to zero. Across all eight cases the optimized
+kernel counts matched the native controls. The profiler ran separately
+from timing. A second warmup revisits every shape to keep recompilation
+out of the NVTX ranges.
+
+### Accuracy and reproduction
+
+In all eight FP32 cases the output and both input gradients were exactly
+equal to the previous bridge and the compiled native implementation on
+the seeded inputs. Maximum absolute error against FP64 was below 4.79e-7
+for outputs and 2.80e-7 for gradients. The references and optional
+comparison packages are described under [published bridge comparisons](#published-bridge-comparisons).
+A separate 16-step nonlinear pendulum check used four batches of 65,536
+new inputs per precision and consumer. Values and both gradients matched
+the respective native compiler exactly. Against independent FP64 tangent
+propagation, maximum absolute gradient errors were 9.35e-7 or less in
+FP32 and 2.67e-15 or less in FP64.
+
+Use the environment below with Nsight Systems and the project root on
+`PYTHONPATH`. The profile command collects 30 synchronized steps per
+range and writes separate CPU profiles for 60 more calls.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD"
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+python benchmarks/bench_interop.py compiled.jsonl --rounds 20 --reps 20
+mkdir -p profile
+nsys profile --trace=cuda,nvtx --cuda-graph-trace=node --sample=none --cpuctxsw=none \
+  --capture-range=cudaProfilerApi --capture-range-end=stop --export=sqlite \
+  -o profile/trace python -m benchmarks.profile_interop profile --lowered
+```
+
 ## RTX 5090 replay benchmarks
 
 Measured on 30 December 2026, starting at `c0a81db` and testing `07c09fd`.

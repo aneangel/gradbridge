@@ -113,6 +113,54 @@ by default. `cache_residuals=False` trades that saved state for forward recomput
 backward. This option applies to the eager bridge; the `torch.compile` and `torch.func`
 callback paths use derivative rules that rebuild the source forward state.
 
+## Compile elementwise arithmetic in the consumer
+
+When a repeatedly evaluated function consists of static, pure tensor arithmetic,
+pass `native=True` and `example_inputs` to the consumer. Gradbridge translates
+the source once. The receiving compiler can then optimize the forward and
+backward together with the rest of your program. The default adapters remain
+available for more general programs.
+
+```python
+import torch
+import jax
+import jax.numpy as jnp
+import gradbridge as gb
+
+examples = (torch.ones(1024), torch.zeros(1024))
+source = gb.from_torch(lambda x, y: torch.sin(x) * y)
+f = gb.to_jax(source, native=True, example_inputs=examples)
+run = jax.jit(jax.value_and_grad(lambda x, y: f(x, y).sum(), argnums=(0, 1)))
+value, grads = run(jnp.ones(1024, dtype=jnp.float32), jnp.zeros(1024, dtype=jnp.float32))
+
+source = gb.from_jax(lambda x, y: jnp.sin(x) * y)
+f_torch = gb.to_torch(source, native=True, example_inputs=examples)
+compiled = torch.compile(f_torch, fullgraph=True, dynamic=False)
+x, y = (t.clone().requires_grad_() for t in examples)
+dx, dy = torch.autograd.grad(compiled(x, y).sum(), (x, y))
+```
+
+Both directions take **PyTorch tensors** as examples. Each input must keep
+its example shape. Use one common FP32 or FP64 dtype, with `jax_enable_x64`
+enabled for FP64. Rebuild the adapter for a different signature. The output
+must be a tensor or a flat tuple of tensors.
+
+The initial subset covers addition, subtraction, multiplication, negation,
+sine, cosine and squares, including scalar coefficients. Support depends on
+the exact operations in the exported graph. PyTorch sources use strict
+`torch.export` with gradients enabled. JAX sources use `jax.make_jaxpr` and
+become PyTorch FX graphs. Unsupported operations raise during translation.
+No framework callback is inserted automatically.
+
+Only use this for ordinary differentiable expressions with all changing
+parameters passed explicitly. The consumer computes derivatives of the
+translated arithmetic. For custom derivatives, mutation, reductions,
+data-dependent branches, stateful modules, device overrides, or changes in
+Python state, use the regular bridge. Check representative values and
+gradients before switching. Compiler fusion and floating-point operation
+ordering can affect other functions. Include tracing and compilation costs
+when measuring a short run.
+
 ## Repeated PyTorch callbacks on CUDA
 
 For a pure PyTorch computation called many times from JAX or TensorFlow,
