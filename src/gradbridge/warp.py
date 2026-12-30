@@ -105,11 +105,12 @@ _EAGER = False  # bwd cannot be captured (the tape records Python callbacks)
 
 
 class _Graph:
-    __slots__ = ("wxs", "tape", "outs", "cts", "fwd", "bwd", "_ranges")
+    __slots__ = ("wxs", "tape", "outs", "cts", "fwd", "bwd", "_ranges", "clear")
 
     def __init__(self, wxs, tape, outs, fwd):
         self.wxs, self.tape, self.outs, self.fwd = wxs, tape, outs, fwd
         self.cts = {o: wp.empty_like(o, requires_grad=False) for o in dict.fromkeys(outs)}
+        self.clear = None
         self.bwd = _NOT_CAPTURED
         self._ranges = _UNSET
 
@@ -118,6 +119,49 @@ class _Graph:
         if self._ranges is _UNSET:
             self._ranges = _touched_ranges(self.tape)
         return self._ranges
+
+
+@wp.struct
+class _GradientBuffer:
+    words: wp.array(dtype=wp.uint32)
+
+
+@wp.kernel(enable_backward=False)
+def _clear_gradients(buffers: wp.array(dtype=_GradientBuffer)):
+    i, lane = wp.tid()
+    words = buffers[i].words
+    for j in range(lane, words.shape[0], 128):
+        words[j] = wp.uint32(0)
+
+
+def _gradient_buffers(tape, device):
+    """Batch small contiguous gradient clears on a captured tape with fixed addresses."""
+    if len(tape.gradients) < 32 or not hasattr(wp.types, "type_size_in_bytes"):
+        return None
+    spans = []
+    for grad in tape.gradients.values():
+        if type(grad) is not wp.array or grad.device != device or not grad.is_contiguous:
+            return None
+        size = grad.size * wp.types.type_size_in_bytes(grad.dtype)
+        if not size:
+            continue
+        if size > 131072 or size % 4 or grad.ptr % 4:
+            return None
+        spans.append((grad.ptr, size))
+    if not spans:
+        return None
+    # The tape owns the allocations. Avoid racing writes for overlapping gradient views.
+    buffers = []
+    end = 0
+    for ptr, size in sorted(spans):
+        if ptr < end:
+            return None
+        end = ptr + size
+        buf = _GradientBuffer()
+        buf.words = wp.array(ptr=ptr, shape=size // 4, dtype=wp.uint32, device=device, copy=False)
+        buffers.append(buf)
+    wp.load_module(module=__name__, device=device)
+    return wp.array(buffers, dtype=_GradientBuffer, device=device)
 
 
 def _warn_capture(name, reason):
@@ -358,8 +402,13 @@ def from_warp(
                 g.bwd = _EAGER
                 if all(isinstance(launch, list) for launch in g.tape.launches):
                     try:
-                        with wp.ScopedCapture(device=g.wxs[0].device, force_module_load=False) as cap:
-                            g.tape.zero()
+                        device = g.wxs[0].device
+                        g.clear = _gradient_buffers(g.tape, device)
+                        with wp.ScopedCapture(device=device, force_module_load=False) as cap:
+                            if g.clear is None:
+                                g.tape.zero()
+                            else:
+                                wp.launch(_clear_gradients, dim=(g.clear.size, 128), inputs=[g.clear], device=device)
                             g.tape.backward(grads=g.cts)
                         g.bwd = cap.graph
                     except Exception as e:

@@ -160,7 +160,41 @@ def _grads(outs, xs, cts, *, create_graph: bool, owned: bool = False):
     return tuple(result)
 
 
-def _make(fn_t: Callable, *, name, framework="torch", n_inputs=None, n_outputs=None, batched=False, device=None):
+class _CapturedCallback:
+    """CUDA graphs for one PyTorch callback, with private buffers per stream and signature."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.graphs = {}
+
+    def run(self, dfn, inputs, stream):
+        # The caller holds the lock through the copies out of the static buffers.
+        key = (stream.device, stream.cuda_stream, tuple((t.shape, t.dtype) for t in inputs))
+        if key not in self.graphs:
+            if len(self.graphs) < 8:
+                self.graphs[key] = None
+            return dfn.eval(*inputs)
+        entry = self.graphs[key]
+        if entry is None:
+            static = [x.clone() for x in inputs]
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                results = dfn.eval(*static)
+            finally:
+                graph.capture_end()
+            self.graphs[key] = graph, static, results
+        else:
+            graph, static, results = entry
+            for dst, src in zip(static, inputs):
+                dst.copy_(src)
+        graph.replay()
+        return results
+
+
+def _make(
+    fn_t: Callable, *, name, framework="torch", n_inputs=None, n_outputs=None, batched=False, device=None, capture=False
+):
     def to_t(x):
         return _convert.to_torch(x, device=device)
 
@@ -223,6 +257,9 @@ def _make(fn_t: Callable, *, name, framework="torch", n_inputs=None, n_outputs=N
         n_outputs=n_outputs,
     )
 
+    if capture:
+        dfn._cuda_callback = _CapturedCallback()
+
     def vjp_body(*args):
         xs, cts = split_primals(dfn, args)
         # Grad mode on entry tells the callers apart: evaluated for a foreign consumer it is off
@@ -234,6 +271,10 @@ def _make(fn_t: Callable, *, name, framework="torch", n_inputs=None, n_outputs=N
             owned = all(t is not c for t, c in zip(txs, converted) if t.requires_grad)
             tcts = [to_t(c) for c in cts]
             outs = _as_tuple(fn_t(*txs))
+            if capture and (_captured_leaves(outs, txs) or any(
+                o.requires_grad and o.is_leaf and all(o is not x for x in txs) for o in outs
+            )):
+                raise ValueError("capture=True requires explicit tensor inputs for trainable parameters")
             return _grads(outs, txs, tcts, create_graph=need_graph, owned=owned)
 
     def jvp_body(*args):
@@ -247,7 +288,7 @@ def _make(fn_t: Callable, *, name, framework="torch", n_inputs=None, n_outputs=N
     def _vjp_factory():
         vjp = _make(
             vjp_body, name=f"{name}_vjp", framework=framework, n_outputs=dfn.n_inputs,
-            batched=batched, device=device,
+            batched=batched, device=device, capture=capture,
         )
         vjp.has_side_effects = True  # accumulates into captured parameters' .grad
         return vjp
@@ -264,18 +305,28 @@ def from_torch(
     n_inputs: Optional[int] = None,
     name: Optional[str] = None,
     device=None,
+    capture: bool = False,
 ) -> DiffFunction:
     """Wrap a PyTorch function ``fn(*tensors) -> tensor | tuple``.
 
     Gradients of any order come from PyTorch's own autograd. ``device`` moves
     incoming arrays to a torch device (e.g. ``"cuda"``) before calling ``fn``.
+
+    ``capture=True`` replays native JAX and TensorFlow CUDA callbacks on their
+    own streams after warmup. Use only for graph-safe, deterministic tensor
+    code with fixed control flow and all parameters passed as inputs. Python
+    side effects, randomness, hidden state and input mutation are unsupported.
+    CPU and non-native calls still run eagerly.
     """
+    if capture and device is not None:
+        raise ValueError("capture=True uses the consumer CUDA device; omit device")
     dfn = _make(
         fn,
         name=name or getattr(fn, "__name__", "torch_fn"),
         n_inputs=infer_n_inputs(fn, n_inputs),
         batched=batched,
         device=device,
+        capture=capture,
     )
     if device is None:
         dfn._torch_native = fn

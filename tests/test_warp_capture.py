@@ -279,3 +279,37 @@ def test_preallocated_buffers_do_not_carry_gradients_between_calls(replays):
     for call in range(4):
         assert torch.equal(_value_and_grad(graphed, _x(call), _x(9))[1], refs[call]), f"call {call}"
     assert replays[0] > 0
+
+
+def test_batched_gradient_clear(monkeypatch):
+    import gradbridge.warp as adapter
+
+    monkeypatch.setitem(_rollout.__globals__, "STEPS", 64)
+    prepared = []
+    prepare = adapter._gradient_buffers
+
+    def record(tape, device):
+        buffers = prepare(tape, device)
+        prepared.append(buffers)
+        return buffers
+
+    monkeypatch.setattr(adapter, "_gradient_buffers", record)
+    eager, graphed = _pair()
+    for i in range(5):
+        x = _x(i, n=137) * 0.25
+        weight = _x(10 + i, n=137)
+        for a, b in zip(_value_and_grad(eager, x, weight), _value_and_grad(graphed, x, weight)):
+            assert torch.equal(a, b)
+    assert len(prepared) == 1 and prepared[0] is not None
+
+
+def test_gradient_buffer_fallback():
+    import gradbridge.warp as adapter
+
+    tape = wp.Tape()
+    x = wp.ones(137, device="cuda", requires_grad=True)
+    tape.gradients.update({i: x.grad for i in range(64)})
+    # Two aliases of the same gradient must never be zeroed in parallel.
+    assert adapter._gradient_buffers(tape, x.device) is None
+    tape.gradients[0] = x.grad[::2]
+    assert adapter._gradient_buffers(tape, x.device) is None

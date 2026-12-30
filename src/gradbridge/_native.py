@@ -176,8 +176,13 @@ class NativeBridge:
         ext = self._streams.get(key)
         if ext is None:
             ext = self._streams[key] = torch.cuda.ExternalStream(stream, device=f"cuda:{ordinal}")
-        with torch.cuda.stream(ext):
-            results = dfn.eval(*[torch.as_tensor(_CudaBuffer(*b), device=f"cuda:{ordinal}") for b in ins])
+        capture = getattr(dfn, "_cuda_callback", None) if stream else None
+        with torch.cuda.stream(ext), capture.lock if capture else contextlib.nullcontext():
+            inputs = [torch.as_tensor(_CudaBuffer(*b), device=f"cuda:{ordinal}") for b in ins]
+            if capture and not torch.cuda.is_current_stream_capturing():
+                results = capture.run(dfn, inputs, ext)
+            else:
+                results = dfn.eval(*inputs)
             _checked_results(results, [b[1] for b in outs])
             for (ptr, shape, dtype), res in zip(outs, results):
                 view = torch.as_tensor(_CudaBuffer(ptr, shape, dtype), device=f"cuda:{ordinal}")

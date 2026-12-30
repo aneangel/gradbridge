@@ -252,3 +252,55 @@ def test_warp_has_no_forward_mode_gpu(gdata):
     x, y = jax.device_put(gdata["x"], gpu), jax.device_put(gdata["y"], gpu)
     with pytest.raises(gb.MaxOrderError, match="forward-mode"):
         jax.jvp(lambda x: f(x, y)[0], (x,), (jnp.ones_like(x),))
+
+
+@pytest.mark.parametrize("consumer", ["jax", "tf"])
+def test_torch_callback_replay_changes_inputs_and_seeds(consumer, dtype):
+    require_gpu(consumer, "torch")
+    source = gb.from_torch(lambda x, y: (x * y, x.square()), capture=True)
+    if consumer == "jax":
+        f = gb.to_jax(source)
+
+        @jax.jit
+        def run(x, y, u, v):
+            outs, pullback = jax.vjp(f, x, y)
+            return (*outs, *pullback((u, v)))
+
+        put = lambda a: jax.device_put(a, gpu_device())  # noqa: E731
+    else:
+        f = gb.to_tf(source)
+
+        @tf.function(autograph=False)
+        def run(x, y, u, v):
+            with tf.GradientTape() as tape:
+                tape.watch([x, y])
+                outs = f(x, y)
+            return (*outs, *tape.gradient(outs, [x, y], output_gradients=(u, v)))
+
+        def put(a):
+            with tf.device("/GPU:0"):
+                return tf.constant(a)
+
+    held = []
+    for n in (17, 129, 17):
+        for i in range(5):
+            x = np.arange(n, dtype=dtype) + i
+            y, u, v = x - 3, x + 2, -x
+            outputs = run(*map(put, (x, y, u, v)))
+            held.append((outputs, (x * y, x**2, y * u + 2 * x * v, x * u)))
+    for outputs, refs in held:
+        _assert_on_gpu(*outputs, dtype=dtype)
+        for value, ref in zip(outputs, refs):
+            np.testing.assert_array_equal(_np64(value), ref)
+    for fn in (source, source.vjp_function):
+        assert any(entry is not None for entry in fn._cuda_callback.graphs.values())
+
+
+def test_torch_capture_requires_explicit_parameters():
+    require_gpu("torch", "jax")
+    param = torch.tensor(3., device="cuda", requires_grad=True)
+    f = gb.from_torch(lambda x: x * param, capture=True)
+    x = torch.ones(5, device="cuda")
+    with pytest.raises(ValueError, match="explicit tensor inputs"):
+        f.vjp_function.eval(x, x)
+    assert param.grad is None
