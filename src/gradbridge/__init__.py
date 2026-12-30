@@ -25,6 +25,7 @@ __version__ = "0.3.0"
 __all__ = [
     "DiffFunction",
     "solver_vjp",
+    "factorized_vjp",
     "Spec",
     "MaxOrderError",
     "HostCopyWarning",
@@ -46,6 +47,13 @@ __all__ = [
     "GradcheckReport",
     "CompareReport",
 ]
+
+
+def factorized_vjp(problem, framework):
+    """Build reusable CUDA factor and solve functions. See :func:`gradbridge.solvers.factorized_vjp`."""
+    from .solvers import factorized_vjp as _f
+
+    return _f(problem, framework)
 
 
 def solver_vjp(problem, framework):

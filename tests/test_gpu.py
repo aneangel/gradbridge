@@ -779,3 +779,75 @@ def test_solver_vjp(framework, dtype, case):
         assert np.isfinite(value[1:]).all()
     with pytest.raises(ValueError, match="matching"):
         run(a, b, w[:-1])
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+@pytest.mark.parametrize("case", ["dense", "tridiagonal"])
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_reusable_solver_factors(framework, case, dtype):
+    require_gpu(framework)
+    prepare, apply = gb.factorized_vjp(case, framework)
+    if framework == "jax":
+        prepare, apply = jax.jit(prepare), jax.jit(apply)
+
+    def put(t):
+        if framework == "jax":
+            return jax.device_put(t, gpu_device())
+        return torch.tensor(t, device="cuda")
+
+    def pack(m):
+        if case == "dense":
+            return m
+        return np.stack(
+            [np.pad(m.diagonal(k, 1, 2), ((0, 0), (max(-k, 0), max(k, 0)))) for k in (-1, 0, 1)],
+            axis=1,
+        ).transpose(2, 1, 0)
+
+    def layout(t):
+        return t if case == "dense" else t.transpose(1, 2, 0)
+
+    rng = np.random.default_rng(61)
+    for n in ((7, 47, 128) if case == "dense" else (7, 47, 128, 137)):
+        a = np.eye(n) + rng.normal(size=(2, n, n)) * 0.01
+        if case == "dense":
+            a = a[:, ::-1, :].copy()
+        else:
+            a *= np.abs(np.subtract.outer(np.arange(n), np.arange(n))) <= 1
+        a = a.astype(dtype)
+        source = put(pack(a))
+        factors = prepare(source)
+        if framework == "torch":
+            source.mul_(2)
+        for scale in (1, 1, 2):
+            b, w = rng.normal(size=(2, 2, n, 2)).astype(dtype)
+            if scale == 2:
+                factors = prepare(put(pack(a * scale)))
+            values = apply(factors, put(layout(b)), put(layout(w)))
+            m = a.astype("f8") * scale
+            x = np.linalg.solve(m, b)
+            v = np.linalg.solve(m.swapaxes(1, 2), w)
+            refs = (layout(x), pack(-v @ x.swapaxes(1, 2)), layout(v))
+            for actual, expected in zip(values, refs, strict=True):
+                value = np.asarray(actual) if framework == "jax" else actual.cpu().numpy()
+                np.testing.assert_allclose(value, expected, **TOLS[dtype])
+    with pytest.raises(ValueError, match="matching"):
+        apply(factors, put(layout(b)), put(layout(w[:-1])))
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+def test_chain_gradcheck(framework):
+    require_gpu(framework)
+    op = gb.solver_vjp("chain", framework)
+    if framework == "jax":
+        op = jax.jit(op)
+
+    def run(*args):
+        if framework == "jax":
+            return tuple(map(np.asarray, op(*(jax.device_put(t, gpu_device()) for t in args))))
+        return tuple(t.cpu().numpy() for t in op(*(torch.tensor(t, device="cuda") for t in args)))
+
+    rng = np.random.default_rng(19)
+    a = rng.uniform(0.2, 0.6, (1, 16, 5))
+    b = rng.normal(size=(1, 16))
+    fn = gb.from_numpy(lambda a, b: run(a, b, np.zeros_like(b))[0], vjp=lambda a, b, w: run(a, b, w)[1:])
+    assert gb.gradcheck(fn, a, b, eps=1e-5, atol=1e-7, rtol=1e-6, raise_on_fail=True)

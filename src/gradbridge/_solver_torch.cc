@@ -4,28 +4,42 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/library.h>
 
-extern "C" int gradbridge_solve(void*, int, int, int, void*, void*, void*, void*, void*, void*);
+extern "C" int gradbridge_solve(void*, int, int, int, int, void*, void*, void*, void*, void*, void*);
 
 namespace {
 using at::Tensor;
 
 std::tuple<Tensor, Tensor, Tensor> Solve(const Tensor& a, const Tensor& b, const Tensor& w, int64_t kind) {
-  TORCH_CHECK(kind >= 0 && kind <= 2 && a.is_cuda() && a.device() == b.device() && a.device() == w.device(),
+  TORCH_CHECK(kind >= 0 && kind <= 6 && a.is_cuda() && a.device() == b.device() && a.device() == w.device(),
               "expected one CUDA device and a valid solver");
   TORCH_CHECK((a.scalar_type() == at::kFloat || a.scalar_type() == at::kDouble) &&
               a.scalar_type() == b.scalar_type() && a.scalar_type() == w.scalar_type(), "invalid solver dtype");
-  TORCH_CHECK(b.sizes() == w.sizes() && (kind == 2 ? a.sizes() == b.sizes() :
-              (a.dim() == 3 && a.size(1) == 16 && a.size(2) == 16 &&
-               b.dim() == 3 && b.size(0) == a.size(0) && b.size(1) == 16 && b.size(2) == 2)),
+  TORCH_CHECK(b.sizes() == w.sizes() && a.numel() > 0 && a.numel() <= INT32_MAX,
               "invalid solver dimensions");
   int64_t n = kind == 2 ? a.numel() : a.size(0);
-  TORCH_CHECK(n > 0 && n <= INT32_MAX / 256, "invalid solver batch size");
+  int64_t size = 16;
+  bool valid = false;
+  if (kind == 2) {
+    valid = a.sizes() == b.sizes() && n <= INT32_MAX / 256;
+  } else if (kind == 4 || kind == 5) {
+    size = a.size(0);
+    n = a.size(2);
+    valid = a.dim() == 3 && a.size(1) == 3 &&
+            (kind == 5 ? b.numel() == 1 : b.sizes() == at::IntArrayRef({size,2,n}));
+  } else if (kind == 6) {
+    valid = a.sizes() == at::IntArrayRef({n,16,5}) && b.sizes() == at::IntArrayRef({n,16});
+  } else {
+    if (kind == 3) size = a.size(1);
+    valid = size > 0 && size <= 128 && a.sizes() == at::IntArrayRef({n,size,size+(kind == 3)}) &&
+            b.sizes() == at::IntArrayRef({n,size,2});
+  }
+  TORCH_CHECK(valid, "invalid solver dimensions");
   c10::cuda::CUDAGuard guard(a.device());
   auto x = at::empty(b.sizes(), b.options());
   auto da = at::empty(a.sizes(), a.options());
   auto db = at::empty(b.sizes(), b.options());
   auto stream = c10::cuda::getCurrentCUDAStream();
-  int rc = gradbridge_solve(stream.stream(), kind, n, a.scalar_type() == at::kDouble,
+  int rc = gradbridge_solve(stream.stream(), kind, n, size, a.scalar_type() == at::kDouble,
                             a.contiguous().data_ptr(), b.contiguous().data_ptr(), w.contiguous().data_ptr(),
                             x.data_ptr(), da.data_ptr(), db.data_ptr());
   TORCH_CHECK(rc == 0, "gradbridge solver launch failed, CUDA status ", rc);
