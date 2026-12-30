@@ -95,3 +95,25 @@ def test_mixed_precision_torch_source_to_numpy(dtype):
     rounded = x.astype({torch.float16: 'f2', torch.float32: 'f4', torch.float64: 'f8'}[dtype]).astype('f8')
     np.testing.assert_allclose(model(x), np.dot(rounded, rounded), rtol=2e-15)
     np.testing.assert_array_equal(model.grad(x), 2 * rounded)
+
+
+@pytest.mark.parametrize("device,graph", [("cpu", False), ("cuda", False), ("cuda", True)])
+@pytest.mark.parametrize("n,reuse,cache", [(2048, False, False), (4096, True, True)])
+def test_long_rollout(device, graph, n, reuse, cache, monkeypatch):
+    from benchmarks.stability import rollout
+
+    if device == "cuda":
+        from test_gpu import require_gpu
+        require_gpu("torch", "warp")
+    launches = []
+    launch = wp.capture_launch
+
+    def counted(*args, **kwargs):
+        launches.append(1)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(wp, "capture_launch", counted)
+    rows = rollout(device, n, 1 - 1 / n if n == 2048 else 511 / 512, reuse, cache, graph)
+    for row in rows:
+        assert row["status"] == "ok", row
+    assert bool(launches) == graph

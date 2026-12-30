@@ -116,3 +116,43 @@ def test_adjoint_identity(source, dtype, device):
     lhs = j1.double() @ w.double() + j2.double() @ z.double()
     rhs = gx.double() @ u.double() + gy.double() @ v.double()
     torch.testing.assert_close(lhs, rhs, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("precision", [32, 64])
+def test_conditioned_solve(device, precision):
+    from benchmarks.stability import F32, F64, sensitivity
+
+    if device == "cuda":
+        require_gpu("torch", "warp")
+    dtype = F32 if precision == 32 else F64
+    row = sensitivity(device, dtype, dtype, dtype, 256)
+    assert row["status"] == "ok", row
+    eps = np.finfo(f"float{precision}").eps
+    for name in ("value", "grad"):
+        metric = row["bridge_" + name]
+        assert metric["native"]["absolute"] == 0
+        assert metric["original"]["relative"] < 8 * row["condition"] * eps
+        assert metric["rounded"]["relative"] < 8 * row["condition"] * eps
+    assert row["bridge_residual"] < 8 * eps
+
+
+@pytest.mark.parametrize("storage", ["float16", "bfloat16", "float32", "float64"])
+@pytest.mark.parametrize("accum", ["float32", "float64"])
+def test_cancelling_reduction(storage, accum):
+    import torch
+    from benchmarks.stability import sensitivity
+
+    row = sensitivity("cpu", getattr(torch, storage), getattr(torch, accum), torch.float64)
+    assert row["status"] == "ok", row
+    assert row["bridge_grad"]["rounded"]["absolute"] == 0
+    if accum == "float64":
+        assert row["bridge_value"]["rounded"]["absolute"] < 1e-7
+
+
+def test_bfloat16_storage_can_destroy_positive_definiteness():
+    from benchmarks.stability import BF16, F64, sensitivity
+
+    row = sensitivity("cpu", BF16, F64, F64, 8192)
+    assert row["status"] == "indefinite"
+    assert row["min_eigenvalue"] < 0
