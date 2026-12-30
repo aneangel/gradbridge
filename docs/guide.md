@@ -113,6 +113,40 @@ by default. `cache_residuals=False` trades that saved state for forward recomput
 backward. This option applies to the eager bridge; the `torch.compile` and `torch.func`
 callback paths use derivative rules that rebuild the source forward state.
 
+## Repeated PyTorch callbacks on CUDA
+
+For a pure PyTorch computation called many times from JAX or TensorFlow,
+try graph replay after checking the ordinary callback. This is useful for
+loops that dispatch many small operations.
+
+```python
+import gradbridge as gb
+import jax
+
+def oscillator(x, v):
+    for _ in range(32):
+        v = v - 0.125 * x
+        x = x + 0.03125 * v
+    return x
+
+step = gb.to_jax(gb.from_torch(oscillator, capture=True))
+run = jax.jit(jax.value_and_grad(lambda x, v: step(x, v).sum(), argnums=(0, 1)))
+```
+
+The native CUDA handler warms up on the first matching call, captures on
+the second and replays using private input buffers. Forward and reverse
+callbacks each retain up to eight stream and input signatures. Additional
+signatures run eagerly. Measure the complete workload including capture
+if signatures change often. The copies into static buffers cost bandwidth.
+
+Use deterministic, capture-safe code. Pass trainable parameters and any
+changing values as tensor arguments. Omit the source device override.
+Python side effects, hidden state, input mutation, random operations,
+host reads and data-dependent control flow are unsupported. A failed
+capture can raise an error. Leave capture disabled for these workloads.
+CPU and non-native callbacks do not use this optimization.
+See the [RTX 5090 measurements](../benchmarks/RESULTS.md#rtx-5090-replay-benchmarks).
+
 ## Native TensorFlow graphs
 
 For an exportable JAX function, `native=True` uses `jax2tf` to produce a TensorFlow graph.
@@ -196,12 +230,12 @@ backward after its initial execution. It then replays those graphs from PyTorch 
 sim = gb.to_torch(gb.from_warp(scene.rollout, in_dtypes=[wp.vec3], capture=True))
 ```
 
-On Newton's `example_diffsim_ball` (288 substeps), the current RTX 5090 measurement takes a
-forward + backward iteration from 69.2 ms to 4.2 ms, compared with 4.0 ms for Newton's native
-CUDA graph. All six measured implementations produce bit-identical input gradients
-([measurement and reproduction](../benchmarks/RESULTS.md#warp-simulation-and-policy-workloads)).
-The example also times a hand-written bridge with hand-captured graphs: all three match. What
-`capture=True` saves is writing and maintaining that capture code, and the cases it gets wrong.
+On Newton's `example_diffsim_ball` (288 substeps), a forward and backward
+iteration on the RTX 5090 took 64.76 ms eagerly and 3.73 ms with capture.
+Newton's native CUDA graph took 4.21 ms in that run. Captured backward
+passes can clear many small, disjoint gradient buffers in one launch.
+Overlapping or noncontiguous buffers retain Warp's ordinary clearing path.
+See the [measurements and reproduction](../benchmarks/RESULTS.md#rtx-5090-replay-benchmarks).
 
 The contract: **every call must launch the same kernels, on the same arrays, with the same
 scalar arguments.** A replay re-issues the recorded launches; it does not run your Python

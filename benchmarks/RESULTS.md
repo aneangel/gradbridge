@@ -1,8 +1,102 @@
 # gradbridge benchmarks
 
-## Current optimization measurements
+## RTX 5090 replay benchmarks
 
-The latest recorded optimization audit used an RTX 5090, PyTorch 2.10.0+cu128,
+Measured on 30 December 2026, starting at `c0a81db` and testing `07c09fd`.
+One NVIDIA GeForce RTX 5090, driver 620.70.10, Python 3.12.12, PyTorch
+2.15.0+cu132, JAX 0.12.0.1, TensorFlow 2.21.0, Warp 1.19.0 and Newton
+1.7.0. Times below are warmed FP32 milliseconds per forward and reverse
+step. Lower is better. Compilation and capture costs are excluded.
+
+The strict runner passed 681 tests with zero skips and recovered spring
+stiffness 4.0. The separate CUDA sweeps matched native Warp exactly on
+288 rollout comparisons through 16,384 steps. Maximum relative gradient
+error against FP64 was 3.98e-6 or less. All 68 stream batches passed.
+The precision sweep produced 118 native matches and eight BF16 cases
+where the rounded matrix lost positive definiteness.
+
+### Physics
+
+| Workload | Native Warp graph | Hand-written graph | Gradbridge graph before | Gradbridge graph after |
+|---|---:|---:|---:|---:|
+| Newton contacts, 288 substeps | 4.208 | 4.251 | 4.330 | 3.734 |
+| Projectile policy, 200 steps, batch 4096, Adam | — | 1.87 | 1.79 | 1.49 |
+
+The native and hand-written columns are controls from the final run.
+The two Gradbridge columns are separate runs. Newton uses the
+[Newton differentiable ball scene](https://github.com/newton-physics/newton/blob/main/newton/examples/diffsim/example_diffsim_ball.py)
+and the repository's cost-per-iteration procedure below. On 16 additional
+randomized launches with changing cotangents, captured Gradbridge and
+hand-written graphs matched native Warp values and gradients exactly.
+Projectile training had identical checked parameter gradients and identical
+300-step loss curves. The final eager Gradbridge path took 64.76 ms on
+Newton and 15.52 ms on projectile training. The hand-written eager bridges
+took 63.83 and 14.47 ms respectively.
+
+To isolate the optimization, `python -m benchmarks.bench_graph_clear` alternates
+the old per-array clears and the new single kernel in the same process. Each
+number is the median of 12 round means of 40 synchronized rollouts. The fixed
+seed here replaces the Newton loss and the projectile policy and optimizer.
+
+| Simulation only | Gradient buffers | Individual clears | Batched clear | Latency reduction |
+|---|---:|---:|---:|---:|
+| Newton | 879 | 4.252 | 3.867 | 9.1% |
+| Projectile | 402 | 1.610 | 1.311 | 18.6% |
+
+### Published bridge comparisons
+
+The PyTorch source ran in a jitted JAX consumer against
+[wrap-torch2jax 0.9.1](https://github.com/rdyro/torch2jax) with first-order
+VJP support. The JAX source ran in PyTorch against
+[jax2torch 0.0.7](https://github.com/lucidrains/jax2torch). The latter
+rejected the current DLPack API. The benchmark temporarily replaces its
+two raw capsule conversions with object-protocol conversions, keeping the
+published autograd wrapper and using a jitted JAX source. These are local
+measurements of that adapted version.
+
+| PyTorch → JAX | Elements | Native JIT | wrap-torch2jax | Gradbridge eager callback | Gradbridge replay |
+|---|---:|---:|---:|---:|---:|
+| Sine product | 1,024 | 0.054 | 0.307 | 0.406 | 0.262 |
+| Sine product | 1,048,576 | 0.055 | 0.321 | 0.399 | 0.280 |
+| Oscillator | 1,024 | 0.058 | 2.409 | 2.233 | 0.548 |
+| Oscillator | 1,048,576 | 0.056 | 2.388 | 2.183 | 1.207 |
+
+| JAX → PyTorch | Elements | Native eager | Native compiled | Adapted jax2torch | Gradbridge |
+|---|---:|---:|---:|---:|---:|
+| Sine product | 1,024 | 0.081 | 0.132 | 1.045 | 0.569 |
+| Sine product | 1,048,576 | 0.085 | 0.139 | 1.040 | 0.574 |
+| Oscillator | 1,024 | 1.387 | 0.160 | 0.958 | 0.706 |
+| Oscillator | 1,048,576 | 1.429 | 0.135 | 1.010 | 0.708 |
+
+Gradbridge replay accelerated the small PyTorch oscillator callback by
+4.07×. The reverse direction uses the existing JAX adapter. Native JAX
+and compiled PyTorch retained large advantages for the oscillator. The
+same conclusion need not hold for more expensive solvers, other shapes,
+cold calls, or multiple devices.
+
+The same seeded FP32 inputs and cotangents were used for each comparison.
+Both gradients and the output were checked against FP64 analytic derivatives
+of the sine product or an independent matrix power for the 32-step symplectic
+Euler oscillator. Maximum absolute errors for Gradbridge were 4.79e-7 for
+values and 2.80e-7 for gradients. Replay matched eager callback results
+exactly. Timing rotates method order over 12 rounds of 20 synchronized
+evaluations and reports median round means. The separate default callback
+matrix below has a different protocol and does not enable PyTorch replay.
+
+From the repository root, use a CUDA compiler compatible with the installed
+PyTorch build, Ninja, the framework dependencies and the two optional packages.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD"
+export XLA_PYTHON_CLIENT_PREALLOCATE=false TF_FORCE_GPU_ALLOW_GROWTH=true
+python -m pip install wrap-torch2jax==0.9.1 jax2torch==0.0.7
+python benchmarks/bench_interop.py results.jsonl
+python -m benchmarks.bench_graph_clear
+```
+
+## Earlier optimization measurements
+
+The earlier optimization audit used an RTX 5090, PyTorch 2.10.0+cu128,
 JAX 0.12.0.1, TensorFlow 2.21.0 and Warp 1.16.0. The
 [environment and CPU/GPU validation](../docs/downstream.md#tested-environment) record the
 full configuration and 505 passing tests with zero skips.
