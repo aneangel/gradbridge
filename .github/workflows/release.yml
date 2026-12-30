@@ -27,8 +27,19 @@ jobs:
       - name: Check metadata and contents
         run: |
           python -m twine check --strict dist/*
-          python -m zipfile -l dist/*.whl | grep -q "gradbridge/_tf_op.cc"
-          python -m zipfile -l dist/*.whl | grep -q "gradbridge/_jax_op.cc"
+          python - <<'PYTHON'
+          from pathlib import Path
+          import tarfile
+          import zipfile
+
+          sources = {p.name for p in Path("src/gradbridge").iterdir() if p.suffix in {".cc", ".cu", ".py"}}
+          with zipfile.ZipFile(next(Path("dist").glob("*.whl"))) as wheel:
+              with tarfile.open(next(Path("dist").glob("*.tar.gz"))) as sdist:
+                  for name, paths in (("wheel", wheel.namelist()), ("sdist", sdist.getnames())):
+                      missing = sources - {Path(p).name for p in paths if Path(p).parent.name == "gradbridge"}
+                      if missing:
+                          raise SystemExit(f"{name} missing package files {sorted(missing)}")
+          PYTHON
       - uses: actions/upload-artifact@v7
         with:
           name: dist
