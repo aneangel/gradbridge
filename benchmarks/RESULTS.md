@@ -1,6 +1,99 @@
 # gradbridge benchmarks
 
-## Native compilation on the RTX 5090
+## Reductions, matrices and physics on the RTX 5090
+
+On 30 December 2026 at `ed08e66`, the median of the 20 ratios of
+Gradbridge time to native time was **1.004× for JAX** and **1.011× for
+PyTorch**. In 35 of 40 comparisons, Gradbridge was within 5% of native.
+Individual ratios ranged from 0.895× to 1.087×. These timings support
+near-native performance on this workload set. Small differences can
+reflect scheduling noise.
+
+Each entry is the median **microseconds per synchronized forward and
+two-input VJP** over 16 rounds of 20 calls, rotating and reversing order
+after warmup. Translation and compilation are excluded. Read each
+translated column against the native column immediately to its left.
+JAX compiles the value and pullback together with `jax.jit`. PyTorch
+uses `torch.compile(fullgraph=True, dynamic=False)` and
+`torch.autograd.grad`. Synchronization and dispatch differ between
+frameworks. All results use the highest matmul precision setting, one
+RTX 5090, driver 620.70.10, JAX 0.12.0.1 and PyTorch 2.15.0+cu132.
+
+| Workload | A storage | Native JAX | Torch → JAX | Native Torch | JAX → Torch |
+|---|---|---:|---:|---:|---:|
+| reduction | fp32 | 55.1 | 54.6 | 132.7 | 135.3 |
+| reduction | fp64 | 57.1 | 55.4 | 149.5 | 154.8 |
+| reduction | fp16 | 53.2 | 54.3 | 156.4 | 145.5 |
+| reduction | bf16 | 52.2 | 53.1 | 133.6 | 131.7 |
+| matmul | fp32 | 56.4 | 56.3 | 228.9 | 229.4 |
+| matmul | fp64 | 194.8 | 196.4 | 273.4 | 290.0 |
+| matmul | fp16 | 80.0 | 80.1 | 202.8 | 211.4 |
+| matmul | bf16 | 67.6 | 69.2 | 217.5 | 211.6 |
+| solve | fp32 | 129.9 | 125.9 | 344.6 | 348.5 |
+| solve | fp64 | 164.4 | 165.5 | 356.5 | 384.5 |
+| solve | fp16 | 125.8 | 130.2 | 358.9 | 357.6 |
+| solve | bf16 | 122.9 | 120.9 | 352.8 | 356.5 |
+| springs | fp32 | 91.4 | 89.2 | 452.8 | 443.5 |
+| springs | fp64 | 130.8 | 128.4 | 485.1 | 494.3 |
+| springs | fp16 | 90.2 | 90.8 | 476.3 | 478.5 |
+| springs | bf16 | 89.6 | 89.5 | 475.6 | 485.2 |
+| pendulum | fp32 | 52.5 | 53.2 | 129.4 | 132.2 |
+| pendulum | fp64 | 172.0 | 170.0 | 554.0 | 563.6 |
+| pendulum | fp16 | 54.7 | 59.4 | 140.9 | 138.8 |
+| pendulum | bf16 | 53.2 | 53.6 | 147.1 | 131.7 |
+
+- Reduction sums the pointwise product of two 2048 × 256 arrays across columns.
+- Matmul computes AᵀB for 16 pairs of 128 × 128 matrices.
+- Solve uses 256 spring systems of size 16 with two right-hand sides each.
+  The largest measured matrix condition number was 1.149 or less.
+- Springs performs 12 fixed-point iterations of X ← B + AX, with A equal
+  to negative time-step-squared times stiffness, on the same batch sizes.
+- Pendulum performs 12 backward Euler fixed-point iterations of
+  x ← b − a sin(x) for 131,072 independent scalar problems.
+
+The strict GPU suite passed 711 tests with zero skips and recovered spring
+stiffness 4.0. CPU validation passed 328 tests with 383 GPU skips.
+
+### Gradient accuracy
+
+All 40 translated outputs and **all 80 input gradients** matched the
+corresponding compiled native arrays exactly for seed 53. Each comparison
+uses a nonuniform random output cotangent. The table reports the largest
+relative L2 errors against independent NumPy FP64 calculations across
+workloads and consumers. The first three columns use the original problem.
+The last two use FP64 calculations on inputs already rounded to the
+benchmark dtypes, isolating arithmetic and gradient storage error.
+
+| A storage | Value | Gradient A | Gradient B | Gradient A, rounded inputs | Gradient B, rounded inputs |
+|---|---:|---:|---:|---:|---:|
+| FP64 | 2.22e-16 | 1.68e-16 | 1.63e-16 | 1.68e-16 | 1.63e-16 |
+| FP32 | 2.07e-7 | 2.06e-7 | 2.06e-7 | 2.03e-7 | 2.03e-7 |
+| FP16 mixed | 2.62e-4 | 4.34e-4 | 2.64e-4 | 2.08e-4 | 2.03e-7 |
+| BF16 mixed | 2.16e-3 | 3.56e-3 | 2.15e-3 | 1.66e-3 | 2.04e-7 |
+
+FP32 and FP64 use one dtype throughout. Mixed cases store A and its
+gradient in the indicated lower precision. They cast A to FP32 and use
+FP32 for B, arithmetic, the cotangent and B's gradient. This measures
+mixed storage with full FP32 computation. It does not measure reduced
+precision tensor-core throughput. Keep sensitive parameters in FP32 or
+FP64. Rounding coefficients can change the underlying system.
+
+The FP64 references differentiate the actual 12 steps. For rounded inputs,
+the worst relative difference between those reference gradients and the
+converged implicit gradients was 4.46e-11. Convergence was checked with a
+direct spring solve and Newton iteration for the pendulum. Other time
+steps, ill-conditioned systems or longer rollouts need separate checks.
+
+Run from the repository root with CUDA-enabled JAX and PyTorch installed.
+
+```sh
+PYTHONPATH=src:. XLA_PYTHON_CLIENT_PREALLOCATE=false python -m benchmarks.bench_physics physics.jsonl
+```
+
+See [the compiler guide](../docs/guide.md#compile-tensor-arithmetic-in-the-consumer)
+for signature and solver constraints.
+
+## Initial elementwise compilation on the RTX 5090
 
 The strict RTX 5090 validation passed 692 tests with zero skips and
 recovered stiffness 4.0. The CPU run passed 317 tests with 375 GPU skips.
@@ -9,7 +102,7 @@ Tested 30 December 2026 on one RTX 5090, driver 620.70.10, PyTorch
 2.15.0+cu132, JAX 0.12.0.1 and Python 3.12.12. The initial profile was
 taken at `716ff06`. Commit `c899dd9` compares the existing bridge and
 the new opt-in paths in the same process. See the [usage and supported
-operations](../docs/guide.md#compile-elementwise-arithmetic-in-the-consumer).
+operations](../docs/guide.md#compile-tensor-arithmetic-in-the-consumer).
 
 The table reports **microseconds per synchronized forward and reverse
 step**. The PyTorch source previously used CUDA graph replay in JAX.

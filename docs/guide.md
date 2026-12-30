@@ -113,7 +113,7 @@ by default. `cache_residuals=False` trades that saved state for forward recomput
 backward. This option applies to the eager bridge; the `torch.compile` and `torch.func`
 callback paths use derivative rules that rebuild the source forward state.
 
-## Compile elementwise arithmetic in the consumer
+## Compile tensor arithmetic in the consumer
 
 When a repeatedly evaluated function consists of static, pure tensor arithmetic,
 pass `native=True` and `example_inputs` to the consumer. Gradbridge translates
@@ -141,12 +141,55 @@ dx, dy = torch.autograd.grad(compiled(x, y).sum(), (x, y))
 ```
 
 Both directions take **PyTorch tensors** as examples. Each input must keep
-its example shape. Use one common FP32 or FP64 dtype, with `jax_enable_x64`
-enabled for FP64. Rebuild the adapter for a different signature. The output
-must be a tensor or a flat tuple of tensors.
+its own example shape and dtype. FP16, BF16, FP32 and FP64 are supported.
+Enable `jax_enable_x64` for FP64. Rebuild the adapter for a different
+signature. The output must be a tensor or a flat tuple of tensors.
 
-The initial subset covers addition, subtraction, multiplication, negation,
-sine, cosine and squares, including scalar coefficients. Support depends on
+The supported subset includes addition, subtraction, multiplication,
+division, negation, sine, cosine, squares, explicit floating-point casts,
+sum and mean reductions, transposes, common matrix and batched matrix
+products, and dense left solves. Use nonsingular FP32 or FP64 systems
+with matched batch dimensions and matrix right-hand sides, or an unbatched
+system with a vector right-hand side. Check conditioning before casting
+coefficients. Singular systems can give different errors across frameworks.
+
+For example, these two sources describe the same implicit spring update
+with a fixed number of iterations. Pass the negative scaled stiffness as
+`a` and the free-motion prediction as `b`.
+
+```python
+def torch_springs(a, b):
+    a = a.to(b.dtype)
+    x = b
+    for _ in range(12):
+        x = b + a @ x
+    return x
+
+def jax_springs(a, b):
+    a = a.astype(b.dtype)
+    return jax.lax.scan(lambda x, _: (b + a @ x, None), b, None, length=12)[0]
+
+examples = (torch.eye(3) * -0.1, torch.ones(3, 1))
+spring_jax = jax.jit(gb.to_jax(gb.from_torch(torch_springs), native=True, example_inputs=examples))
+spring_torch = torch.compile(
+    gb.to_torch(gb.from_jax(jax_springs), native=True, example_inputs=examples),
+    fullgraph=True, dynamic=False,
+)
+```
+
+Python loops with static trip counts are traced. JAX-to-PyTorch also
+unrolls a single level of carry-only `lax.scan` up to 128 steps without
+stacked inputs or outputs. Large graphs can increase compile time.
+Gradients follow the actual iterations. Check convergence of both values
+and derivatives when approximating an implicit solution.
+
+For mixed precision, cast stored coefficients to FP32 before computation.
+An FP16 or BF16 input receives a gradient in its own dtype. Keep trainable
+inputs in FP32 or FP64 when that rounding would matter. For precision-sensitive
+matrix products use `torch.set_float32_matmul_precision("highest")` and
+`jax.config.update("jax_default_matmul_precision", "highest")`.
+
+Support depends on
 the exact operations in the exported graph. PyTorch sources use strict
 `torch.export` with gradients enabled. JAX sources use `jax.make_jaxpr` and
 become PyTorch FX graphs. Unsupported operations raise during translation.
@@ -154,7 +197,7 @@ No framework callback is inserted automatically.
 
 Only use this for ordinary differentiable expressions with all changing
 parameters passed explicitly. The consumer computes derivatives of the
-translated arithmetic. For custom derivatives, mutation, reductions,
+translated arithmetic. For custom derivatives, mutation,
 data-dependent branches, stateful modules, device overrides, or changes in
 Python state, use the regular bridge. Check representative values and
 gradients before switching. Compiler fusion and floating-point operation
