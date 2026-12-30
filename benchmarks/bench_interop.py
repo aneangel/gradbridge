@@ -90,8 +90,8 @@ def methods(direction, tfun, jfun, args):
         key: torch_step(fn, x, y, c)
         for key, fn in {
             "native": tfun,
-            "native_compiled": torch.compile(tfun, fullgraph=True),
-            "gradbridge_lowered": torch.compile(lowered, fullgraph=True),
+            "native_compiled": torch.compile(tfun, fullgraph=True, dynamic=False),
+            "gradbridge_lowered": torch.compile(lowered, fullgraph=True, dynamic=False),
             "gradbridge": gb.to_torch(gb.from_jax(jfun)),
             "jax2torch": external,
         }.items()
@@ -132,6 +132,8 @@ def measure(steps, reference, rounds, reps):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
     for i in range(rounds):
         keys = list(steps)
+        if (i // len(keys)) % 2:
+            keys.reverse()
         for key in keys[i % len(keys) :] + keys[: i % len(keys)]:
             start = time.perf_counter()
             for _ in range(reps):

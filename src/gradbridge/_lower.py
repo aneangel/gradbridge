@@ -61,7 +61,8 @@ def torch_to_jax(dfn, examples):
     with torch.inference_mode(False), torch.enable_grad():
         args = tuple(torch.empty_like(x, requires_grad=True) for x in examples)
         program = torch.export.export(_Source(dfn._torch_native), args, strict=True)
-    if not all(child.is_leaf() for child in program.call_spec.out_spec.children_specs):
+    out_spec = program.call_spec.out_spec
+    if out_spec.num_nodes != 1 + out_spec.num_leaves:
         raise ValueError("native lowering requires flat tensor outputs")
     graph = program.graph
     inputs = [n for n in graph.nodes if n.op == "placeholder"]

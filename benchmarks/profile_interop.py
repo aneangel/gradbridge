@@ -22,13 +22,13 @@ def routes(n, name, lowered):
     methods = {
         "jax_native": jax_step(j, *a),
         "jax_callback": jax_step(gb.to_jax(gb.from_torch(t, capture=True)), *a),
-        "torch_native": torch_step(torch.compile(t, fullgraph=True), x, y, c),
+        "torch_native": torch_step(torch.compile(t, fullgraph=True, dynamic=False), x, y, c),
         "torch_dlpack": torch_step(gb.to_torch(gb.from_jax(j)), x, y, c),
     }
     if lowered:
         methods["jax_lowered"] = jax_step(gb.to_jax(gb.from_torch(t), native=True, example_inputs=(x, y)), *a)
         op = gb.to_torch(gb.from_jax(j), native=True, example_inputs=(x, y))
-        methods["torch_lowered"] = torch_step(torch.compile(op, fullgraph=True), x, y, c)
+        methods["torch_lowered"] = torch_step(torch.compile(op, fullgraph=True, dynamic=False), x, y, c)
     for key, step in methods.items():
         for _ in range(6):
             result = step()
@@ -50,6 +50,10 @@ if __name__ == "__main__":
         for name in ("oscillator", "sin_mul")
         for item in routes(n, name, opts.lowered)
     )
+    # Revisit every specialization after all sizes have been compiled.
+    for step in steps.values():
+        for _ in range(3):
+            step()
     torch.cuda.synchronize()
     torch.cuda.cudart().cudaProfilerStart()
     for label, step in steps.items():
