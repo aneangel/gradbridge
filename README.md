@@ -6,7 +6,22 @@
 TensorFlow, NVIDIA Warp or NumPy, then call it — and differentiate through it — from any of
 the others. Supported GPU handoffs share device buffers; NumPy functions execute on the host.
 
-## New in 0.3.0
+## New in 0.4.0
+
+- Compile supported PyTorch and JAX functions in the receiving framework with
+  `native=True`. The supported operations include reductions, matrix products,
+  dense solves and fixed iterations.
+- Use `gb.solver_vjp` for first-order CUDA solution gradients and
+  `gb.factorized_vjp` to reuse dense or tridiagonal factors across steps.
+  The optional CUDA kernels require a CUDA toolkit and a C++ compiler.
+- Replay eligible PyTorch callbacks on CUDA and check gradients across
+  input scales with improved finite differences and shape validation.
+
+See the [usage guide](https://github.com/aneangel/gradbridge/blob/v0.4.0/docs/guide.md)
+for solver restrictions and the [benchmarks](https://github.com/aneangel/gradbridge/blob/v0.4.0/benchmarks/RESULTS.md)
+for timings and numerical checks.
+
+## Highlights from 0.3.0
 
 | Area | What is available now |
 |---|---|
