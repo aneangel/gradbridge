@@ -119,6 +119,20 @@ __global__ void Pendulum(int n, const T* a, const T* b, const T* w, T* x, T* da,
   db[i] = v;
 }
 
+// Compensate long FP32 triangular updates, including the product residual.
+template <typename T>
+__device__ void Subtract(T& sum, T& error, T a, T b) {
+  if constexpr (sizeof(T) == 4) {
+    T product = __fmul_rn(a, b);
+    T delta = __fsub_rn(error, product);
+    T next = __fadd_rn(sum, delta);
+    error = __fsub_rn(delta, __fsub_rn(next, sum)) - fmaf(a, b, -product);
+    sum = next;
+  } else {
+    sum -= a*b;
+  }
+}
+
 // Each lane owns up to four rows. Apply the pivot sequence to B and
 // scatter the adjoint back through the inverse permutation.
 template <typename T, int rows>
@@ -153,6 +167,7 @@ __global__ void Dense(int n, const T* lu, const T* b, const T* w, T* x, T* da, T
   }
   // L then U for the primal, U^T then L^T for the adjoint.
   for (int pass = 0; pass < 2; ++pass) {
+    T ey[rows][2] = {}, ev[rows][2] = {};
     for (int k = 0; k < n; ++k) {
       int j = pass ? n-1-k : k;
       T pivot = lu[j*(n+2)];
@@ -180,8 +195,8 @@ __global__ void Dense(int n, const T* lu, const T* b, const T* w, T* x, T* da, T
         } else if (i < n && (pass ? i < j : i > j)) {
           T l = lu[i*(n+1)+j], u = lu[j*(n+1)+i];
           for (int h = 0; h < 2; ++h) {
-            y[r][h] -= l * p[h];
-            v[r][h] -= u * q[h];
+            Subtract(y[r][h], ey[r][h], l, p[h]);
+            Subtract(v[r][h], ev[r][h], u, q[h]);
           }
         }
       }

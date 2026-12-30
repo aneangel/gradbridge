@@ -19,7 +19,7 @@ _KINDS = ("solve", "springs", "pendulum")
 def _library():
     nvcc = os.environ.get("NVCC", "nvcc")
     version = subprocess.check_output([nvcc, "--version"], text=True).split("release ")[1].split(",")[0]
-    return build(Path(__file__).with_name("_solvers.cu"), "solvers", version, ["-arch=all-major"], nvcc=nvcc)
+    return build(Path(__file__).with_name("_solvers.cu"), "solvers", version, ["-arch=all-major", "-std=c++17"], nvcc=nvcc)
 
 
 def _check(kind, a, b, w):
