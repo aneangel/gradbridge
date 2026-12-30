@@ -591,7 +591,7 @@ def _eager_ok() -> bool:
 _SAFE_TO_CACHE = {"torch", "jax", "tensorflow", "numpy", "warp"}
 
 
-def to_torch(fn, *, cache_residuals: Optional[bool] = None) -> Callable:
+def to_torch(fn, *, cache_residuals: Optional[bool] = None, native: bool = False, example_inputs=None) -> Callable:
     """Expose any gradbridge function to PyTorch.
 
     The result accepts tensors (or any arrays) and returns a tensor, or a tuple
@@ -615,8 +615,20 @@ def to_torch(fn, *, cache_residuals: Optional[bool] = None) -> Callable:
     ``False`` to always recompute when those writes cannot be annotated.
     Calls without reverse-mode gradients (including ``torch.no_grad()``) skip
     building the source's backward state.
+
+    With ``native=True``, lower a pure elementwise JAX function to PyTorch
+    before calling ``torch.compile``. Pass a tuple of FP32 or FP64 PyTorch
+    tensors as ``example_inputs`` to fix the shapes and dtype.
     """
     dfn = as_diff_function(fn)
+    if native:
+        from ._lower import jax_to_torch
+
+        if cache_residuals is not None:
+            raise ValueError("cache_residuals does not apply to native lowering")
+        return jax_to_torch(dfn, example_inputs)
+    if example_inputs is not None:
+        raise ValueError("example_inputs requires native=True")
     op = _custom_op(dfn)
     primal_overload = op.overload
     jvp_overload = _custom_op(dfn.jvp_function).overload if dfn.has_jvp else None

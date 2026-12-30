@@ -69,6 +69,7 @@ def methods(direction, tfun, jfun, args):
             key: jax_step(fn, *inputs)
             for key, fn in {
                 "native": jfun,
+                "gradbridge_lowered": gb.to_jax(gb.from_torch(tfun), native=True, example_inputs=(x, y)),
                 "gradbridge": gb.to_jax(gb.from_torch(tfun)),
                 "gradbridge_graph": gb.to_jax(captured),
                 "wrap-torch2jax": wrap_torch2jax.torch2jax(tfun, x, y, depth=1),
@@ -84,11 +85,13 @@ def methods(direction, tfun, jfun, args):
     module = importlib.import_module("jax2torch.jax2torch")
     compiled = jax.jit(jfun)
     external = module.jax2torch(compiled)
+    lowered = gb.to_torch(gb.from_jax(jfun), native=True, example_inputs=(x, y))
     return {
         key: torch_step(fn, x, y, c)
         for key, fn in {
             "native": tfun,
             "native_compiled": torch.compile(tfun, fullgraph=True),
+            "gradbridge_lowered": torch.compile(lowered, fullgraph=True),
             "gradbridge": gb.to_torch(gb.from_jax(jfun)),
             "jax2torch": external,
         }.items()
@@ -111,6 +114,17 @@ def measure(steps, reference, rounds, reps):
                 a = np.asarray(value)
             np.testing.assert_allclose(a, ref, rtol=5e-6, atol=2e-6)
             errors[key].append(float(np.max(np.abs(a - ref))))
+    native = steps.get("native_compiled", steps["native"])()
+    lowered = steps["gradbridge_lowered"]()
+    prior = steps.get("gradbridge_graph", steps["gradbridge"])()
+    delta = []
+    for a, b, old in zip(native, lowered, prior, strict=True):
+        if isinstance(a, torch.Tensor):
+            assert torch.equal(a, b)
+            delta.append(float((b - old).abs().max()))
+        else:
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+            delta.append(float(np.max(np.abs(np.asarray(b) - np.asarray(old)))))
     if "gradbridge_graph" in steps:
         eager = steps["gradbridge"]()
         replay = steps["gradbridge_graph"]()
@@ -127,13 +141,14 @@ def measure(steps, reference, rounds, reps):
         ms={k: statistics.median(s) for k, s in samples.items()},
         samples_ms=samples,
         max_abs_value_dx_dy=errors,
+        lowered_vs_prior_max_abs=delta,
     )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--rounds", type=int, default=12)
+    parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--reps", type=int, default=20)
     args = parser.parse_args()
     assert jax.default_backend() == "gpu"

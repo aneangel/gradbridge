@@ -369,3 +369,77 @@ def test_jax_tensorflow_callback_does_not_require_warp(device, monkeypatch):
     np.testing.assert_allclose(out.numpy(), np.sin([0.2, 0.4]), rtol=1e-9)
     np.testing.assert_allclose(grad.numpy(), np.cos([0.2, 0.4]), rtol=1e-9)
     assert target[1:] in out.device and target[1:] in grad.device
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("consumer", ["torch", "jax"])
+def test_native_elementwise_values_and_gradients(device, dtype, consumer):
+    _require(device, "torch", "jax")
+    examples = (torch.ones(17, dtype=dtype, device=device),) * 2
+    if consumer == "jax":
+        source = gb.from_torch(lambda x, y: (torch.sin(x) * y, x.square() - 0.5 * y))
+        op = gb.to_jax(source, native=True, example_inputs=examples)
+        target = jax.devices("gpu" if device == "cuda" else "cpu")[0]
+
+        @jax.jit
+        def run(x, y, u, v):
+            out, vjp = jax.vjp(op, x, y)
+            return (*out, *vjp((u, v)))
+    else:
+        source = gb.from_jax(lambda x, y: (jnp.sin(x) * y, jnp.square(x) - 0.5 * y))
+        op = gb.to_torch(source, native=True, example_inputs=examples)
+        compiled = torch.compile(op, fullgraph=True, backend="inductor" if device == "cuda" else "eager")
+
+    rng = np.random.default_rng(37)
+    for _ in range(3):
+        x, y, u, v = rng.standard_normal((4, 17)).astype("f4" if dtype == torch.float32 else "f8")
+        if consumer == "jax":
+            outputs = run(*(jax.device_put(t, target) for t in (x, y, u, v)))
+            assert all(t.devices() == {target} and t.dtype == x.dtype for t in outputs)
+            values = tuple(map(np.asarray, outputs))
+        else:
+            a, b, c, d = (torch.tensor(t, device=device, requires_grad=True) for t in (x, y, u, v))
+            out = compiled(a, b)
+            outputs = (*out, *torch.autograd.grad(out, (a, b), (c, d)))
+            assert all(t.device == a.device and t.dtype == dtype for t in outputs)
+            values = tuple(t.detach().cpu().numpy() for t in outputs)
+        x, y, u, v = (t.astype("f8") for t in (x, y, u, v))
+        refs = (np.sin(x) * y, x**2 - 0.5 * y, np.cos(x) * y * u + 2 * x * v, np.sin(x) * u - 0.5 * v)
+        tol = 1e-6 if dtype == torch.float32 else 1e-13
+        for actual, expected in zip(values, refs, strict=True):
+            np.testing.assert_allclose(actual, expected, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("consumer", ["torch", "jax"])
+def test_native_elementwise_higher_derivatives_and_signature(consumer):
+    examples = (torch.ones(3, dtype=torch.float64),)
+    if consumer == "jax":
+        op = gb.to_jax(gb.from_torch(lambda x: -torch.cos(x) + x**2), native=True, example_inputs=examples)
+        x = jnp.arange(3, dtype=jnp.float64)
+        h = jax.jit(jax.jacfwd(jax.grad(lambda a: op(a).sum())))(x)
+        np.testing.assert_allclose(h, np.diag(2 + np.cos(np.arange(3))), atol=1e-13)
+        other = x.astype(jnp.float32)
+    else:
+        op = gb.to_torch(gb.from_jax(lambda x: -jnp.cos(x) + x**2), native=True, example_inputs=examples)
+        x = torch.arange(3, dtype=torch.float64)
+        h = torch.func.hessian(lambda a: op(a).sum())(x)
+        torch.testing.assert_close(h, torch.diag(2 + x.cos()), atol=1e-13, rtol=1e-13)
+        other = x.float()
+    for invalid in (x[:2], other):
+        with pytest.raises(ValueError, match="shape or dtype"):
+            op(invalid)
+
+
+def test_native_lowering_rejects_unsupported_semantics():
+    examples = (torch.ones(3),)
+    for fn in (lambda x: x.detach() * x, lambda x: x.sum(), lambda x: (x, [x * x])):
+        with pytest.raises(ValueError, match="unsupported|flat"):
+            gb.to_jax(gb.from_torch(fn), native=True, example_inputs=examples)
+    for fn in (jax.lax.stop_gradient, jnp.sum, lambda x: x ** 3):
+        with pytest.raises(ValueError, match="unsupported"):
+            gb.to_torch(gb.from_jax(fn), native=True, example_inputs=examples)
+    with pytest.raises(ValueError, match="example_inputs"):
+        gb.to_torch(gb.from_jax(jnp.sin), native=True)
+    with pytest.raises(TypeError, match="float32 or float64"):
+        gb.to_jax(gb.from_torch(torch.sin), native=True, example_inputs=(torch.ones(3).half(),))

@@ -341,15 +341,25 @@ def _jvp_wrapped(dfn: DiffFunction):
     return f
 
 
-def to_jax(fn, *, mode: str = "vjp") -> Callable:
+def to_jax(fn, *, mode: str = "vjp", native: bool = False, example_inputs=None) -> Callable:
     """Expose any gradbridge function to JAX.
 
     ``mode="vjp"`` (default): reverse mode -- ``jax.grad``, ``jax.vjp``,
     ``jax.jacrev``, nested to any order the source supports.
     ``mode="jvp"``: forward mode -- ``jax.jvp``, ``jax.jacfwd``.
     Both work under ``jax.jit`` and ``jax.vmap``.
+
+    With ``native=True``, export a pure elementwise PyTorch function as JAX
+    expressions supporting both AD modes. Pass a tuple of FP32 or FP64
+    PyTorch tensors as ``example_inputs`` to fix the shapes and dtype.
     """
     dfn = as_diff_function(fn)
+    if native and mode in ("vjp", "jvp"):
+        from ._lower import torch_to_jax
+
+        return torch_to_jax(dfn, example_inputs)
+    if example_inputs is not None and not native:
+        raise ValueError("example_inputs requires native=True")
     if mode == "vjp":
         f = _vjp_wrapped(dfn)
     elif mode == "jvp":
