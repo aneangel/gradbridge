@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import warnings
+import weakref
 
 import numpy as np
 
@@ -70,7 +71,14 @@ def wp_to_torch(a):
 
     import torch
 
-    _torch_after_warp(torch.device(f"cuda:{a.device.ordinal}"))
+    streams = _torch_and_warp_streams(torch.device(f"cuda:{a.device.ordinal}"))
+    if streams is not None and streams[0].cuda_stream != streams[1].cuda_stream:
+        producer, consumer = streams
+        consumer.wait_stream(producer)
+        # Torch keeps this view alive through storage aliases (including detach). Before
+        # Warp recycles the allocation, order its stream after the last queued torch read.
+        a = a.view(a.dtype)
+        weakref.finalize(a, producer.wait_stream, consumer).atexit = False
     t = wp.to_torch(a, requires_grad=False)
     t._warp_array = a  # keep the Warp allocation alive as long as the tensor
     return t

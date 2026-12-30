@@ -129,3 +129,73 @@ For a new simulation, test several step sizes and directions against a
 manufactured solution or an independently derived sensitivity. Supply
 explicit derivative rules when accuracy matters. Inspect `gradcheck`'s
 note to see whether it used finite differences on both sides.
+
+### Conditioning, long rollouts and allocation lifetime
+
+Run from the repository root with an editable install. Each command writes a
+new JSON Lines file. Use a fresh directory for each revision. The strict GPU
+runner covers the short regressions. These sweeps are separate experiments.
+
+```bash
+mkdir -p validation-results/stability
+for device in cpu cuda; do
+  for suite in precision rollout stress; do
+    python -m benchmarks.stability "$suite" --device "$device" \
+      --output "validation-results/stability/$device-$suite.jsonl"
+  done
+done
+python -m benchmarks.stability streams --device cuda \
+  --output validation-results/stability/cuda-streams.jsonl
+```
+
+An adjoint identity compares two implementations of the same linear map.
+For example, multiplying both derivative rules by two still satisfies
+`<Jv,w> = <v,Jᵀw>`. Compare each result with an independent derivative.
+For the rotated solve, the exact solution is the manufactured input and the
+gradient is `Q diag(1, κ) Qᵀ w`. The small eigenvalue magnifies perturbations
+along its eigenvector by κ. Even a tiny residual can hide a large error there.
+
+The precision sweep varies coefficient storage, arithmetic and transfer
+dtypes independently. The storage reference uses quantized coefficients
+with the original right-hand side. The rounded reference uses the actual
+operands after input and arithmetic casts, solved in NumPy FP64 or summed
+with `math.fsum`. The remaining error includes arithmetic and output casts.
+The native comparison isolates any additional bridge discrepancy. Relative
+errors use Euclidean norms and are null for a zero reference. Residuals use
+`||Ax-b|| / (||A|| ||x|| + ||b||)`. Overflow and underflow flags check casts
+to infinity and nonzero inputs or rounded references cast to zero.
+A cancellation that sums to zero is recorded in the error metrics.
+An indefinite or singular matrix is reported before solving. An `ok`
+precision row means agreement with native execution, without an accuracy
+guarantee for the chosen precision.
+
+On one RTX 5090 with PyTorch 2.15.0 and Warp 1.19.0, the all-FP32 solve
+at κ = 65536 had a normalized residual of 1.45e-8, relative solution error
+1.87e-3 and relative gradient error 2.55e-3. The rounded condition number
+was 65638.56. BF16 storage made the matrix indefinite at κ = 8192 and
+65536 on both CPU and CUDA. Both lost the full reduction signal of 1.024
+with FP32 storage and accumulation. Increasing accumulation precision
+cannot recover coefficients already rounded away.
+
+The rollout sweep compares native Warp and the PyTorch consumer with
+`x² r^(2N)` and `2x w r^(2N)` in FP64. It checks 64, 512, 2048 and 4096
+steps. The separate stress sweep checks 16384. Each uses a relative
+tolerance of 5e-5 with zero absolute tolerance, and exact agreement with
+native Warp. The first failing horizon refers to sampled horizons only.
+CUDA graph runs count actual launches. CUDA graph replay and stream
+tests require a GPU.
+
+A producer-to-consumer wait orders the first read. The allocation must
+also survive the last asynchronous read, including reads through a detached
+alias. On two non-default torch streams the old Warp export produced
+incorrect values and gradients under allocation pressure. A fresh process
+reproduced mismatches in 101 of 260 batches including warmups. Ordering
+Warp after the consumer on final view release gave zero in the repeat.
+The test uses the original consuming stream for each alias. Callers moving
+aliases to additional streams must order those uses themselves.
+
+Compare allocated, reserved and peak bytes within each fixed configuration
+after warmup. Allocated bytes track live torch tensors, reserved bytes
+include reusable blocks, and device-wide free memory also reflects Warp,
+other frameworks and other processes. A stable trace cannot exclude all
+races or establish correctness on multiple GPUs.

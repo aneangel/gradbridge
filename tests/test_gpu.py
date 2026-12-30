@@ -697,3 +697,32 @@ def test_captured_parameters_through_jax_ffi_survive_dce():
     step(jax.device_put(xn, gpu_device())).block_until_ready()
     assert net.weight.grad is not None, "the backward was dropped as dead code"
     torch.testing.assert_close(net.weight.grad, ref)
+
+
+def test_warp_storage_release_waits_for_last_torch_alias(monkeypatch):
+    """The last alias can disappear while a side stream still reads the allocation."""
+    from gradbridge import _convert
+
+    require_gpu("torch", "warp")
+    side = torch.cuda.Stream()
+    owner = wp.ones(1024, device="cuda", dtype=wp.float32)
+    producer = wp.get_stream(owner.device)
+    waits = []
+    wait = wp.Stream.wait_stream
+
+    def record(stream, other, *args, **kwargs):
+        waits.append((stream.cuda_stream, other.cuda_stream))
+        return wait(stream, other, *args, **kwargs)
+
+    monkeypatch.setattr(wp.Stream, "wait_stream", record)
+    with torch.cuda.stream(side):
+        alias = _convert.wp_to_torch(owner).detach()
+        assert alias.data_ptr() == owner.ptr
+        del owner
+        result = alias.sum()
+        release = (producer.cuda_stream, side.cuda_stream)
+        assert release not in waits
+        del alias
+        assert release in waits
+    side.synchronize()
+    assert result.item() == 1024

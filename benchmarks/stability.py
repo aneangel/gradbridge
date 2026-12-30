@@ -93,6 +93,11 @@ def sensitivity(device, storage, accum, boundary, k=None):
         for name, val, ref in zip(("value", "grad"), storage_ref, original):
             row["storage_" + name] = errors(val, ref)
 
+    for ref in rounded:
+        cast = host(torch.as_tensor(ref, dtype=boundary, device=device))
+        row["overflow"] |= bool(np.isinf(cast).any())
+        row["underflow"] |= bool(((ref != 0) & (cast == 0)).any())
+
     def source(x):
         assert x.dtype == boundary and x.device == rhs.device
         mat, v = coeff.to(accum), x.to(accum)
@@ -167,7 +172,7 @@ def simulator(n, r, reuse):
 def rollout(device, n, r, reuse, cache, graph=False):
     wp.init()
     sim = simulator(n, r, reuse)
-    op = gb.to_torch(gb.from_warp(sim, capture=graph), cache_residuals=cache)
+    op = gb.to_torch(gb.from_warp(sim, device=device, capture=graph), cache_residuals=cache)
     base = torch.tensor([0.5, -1.25, 2.0], device=device, dtype=F32)
     weights = (base, base.flip(0) * -2)
     if graph:
@@ -235,7 +240,7 @@ def stream_batches(graph, cache):
         torch.cuda.reset_peak_memory_stats()
         checks = [enqueue(i + 24 * (batch + 1)) for i in range(24)]
         torch.cuda.synchronize()
-        failed = [i for i, check in enumerate(checks) if not check.all().item()]
+        failed = [(i, check.tolist()) for i, check in enumerate(checks) if not check.all().item()]
         del checks
         torch.cuda.synchronize()
         yield dict(
@@ -309,6 +314,7 @@ def main():
     wp.capture_launch = counted
     failed = False
     previous = 0
+    first_failure = None
     with args.output.open("x") as f:
         for row in sweep(args.device, args.suite):
             if row.get("graph") and (args.suite == "streams" or (row["forward"], row["backward"]) == (0, 0)):
@@ -316,9 +322,13 @@ def main():
                 if replays == previous:
                     row["status"] = "failed"
             previous = replays
+            if row["status"] == "failed" and "horizon" in row:
+                first_failure = min(first_failure or row["horizon"], row["horizon"])
             print(json.dumps({**meta, **row}, allow_nan=False), file=f, flush=True)
             failed |= row["status"] in ("failed", "nonfinite")
     wp.capture_launch = launch
+    if args.suite in ("rollout", "stress"):
+        print(json.dumps({"first_failed_horizon": first_failure}))
     return int(failed)
 
 
