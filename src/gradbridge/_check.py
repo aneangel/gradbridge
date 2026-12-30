@@ -7,13 +7,14 @@ model in JAX and in PyTorch -- agree on values and gradients.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import List, Optional
 
 import numpy as np
 
 from . import _convert, _fd
-from ._core import as_diff_function
+from ._core import _checking, as_diff_function
 
 
 @dataclass
@@ -53,7 +54,41 @@ class GradcheckReport:
 
 
 def _np(x):
-    return np.asarray(_convert.to_numpy(x))
+    # Snapshot outputs before another evaluation can reuse their storage.
+    value = np.array(_convert.to_numpy(x), copy=True)
+    if np.iscomplexobj(value):
+        raise TypeError("gradient checks require real arrays; complex derivatives are unsupported")
+    return value
+
+
+@contextmanager
+def _validation():
+    token = _checking.set(True)
+    try:
+        yield
+    finally:
+        _checking.reset(token)
+
+
+def _validate_args(args, rtol, atol):
+    if not any(np.issubdtype(x.dtype, np.floating) and x.size for x in args):
+        raise ValueError("provide at least one nonempty real floating-point input")
+    if not all(np.isfinite(x).all() for x in args):
+        raise ValueError("gradient checks require finite inputs")
+    if not all(np.isfinite(t) and t >= 0 for t in (rtol, atol)):
+        raise ValueError("tolerances must be finite and nonnegative")
+
+
+def _matches_layout(values, refs):
+    return len(values) == len(refs) and all(x.shape == ref.shape for x, ref in zip(values, refs))
+
+
+def _finite(values):
+    return all(np.isfinite(x).all() for x in values)
+
+
+def _checkable(outputs):
+    return _finite(outputs) and any(np.issubdtype(x.dtype, np.floating) and x.size for x in outputs)
 
 
 def _random_like(rng, arrays):
@@ -63,6 +98,7 @@ def _random_like(rng, arrays):
     ]
 
 
+@_validation()
 def gradcheck(
     fn,
     *xs,
@@ -82,28 +118,57 @@ def gradcheck(
     dfn = as_diff_function(fn)
     rng = np.random.default_rng(seed)
     args = [_np(x) for x in xs]
-    target = dfn
-    for _ in range(order - 1):
-        outs = [_np(o) for o in target.eval(*args)]
-        args = args + _random_like(rng, outs)
-        target = target.vjp_function
-
-    outs = [_np(o) for o in target.eval(*args)]
-    cts = _random_like(rng, outs)
-    analytic = [_np(g) for g in target.vjp_function.eval(*args, *cts)]
-    numeric = _fd.fd_vjp(target, *args, cts=cts, eps=eps)
+    _validate_args(args, rtol, atol)
+    if not isinstance(order, (int, np.integer)) or order < 1:
+        raise ValueError("order must be a positive integer")
+    if eps is not None:
+        _fd.validate_eps(eps)
 
     report = GradcheckReport(name=dfn.name, order=order)
+
+    def fail(reason):
+        report.note = reason
+        report.inputs = [InputCheck(i, x.shape, np.inf, np.inf, False) for i, x in enumerate(args)]
+        if raise_on_fail:
+            raise AssertionError(str(report))
+        return report
+
+    target = dfn
+    for level in range(order):
+        outs = [_np(o) for o in target.eval(*args)]
+        if not _checkable(outs):
+            return fail("expected finite outputs with at least one nonempty floating-point array")
+        cts = _random_like(rng, outs)
+        rule = target.vjp_function
+        if level + 1 < order:
+            args += cts
+            target = rule
+
+    analytic = [_np(g) for g in rule.eval(*args, *cts)]
+    if not _matches_layout(analytic, args):
+        return fail(f"expected VJP shapes {[x.shape for x in args]}, got {[x.shape for x in analytic]}")
+    if not _finite(analytic):
+        return fail("nonfinite VJP")
+    numeric = _fd.fd_vjp(target, *args, cts=cts, eps=eps)
+    if not _finite(numeric):
+        return fail("nonfinite finite-difference reference")
+
+    notes = []
     if any(a.dtype == np.float32 for a in args):
-        report.note = "float32 inputs: finite differences are noisy, prefer float64"
+        notes.append("float32 inputs: finite differences are noisy, prefer float64")
+    if rule.framework.startswith("finite-differences("):
+        notes.append("both sides use finite differences; this is not an independent derivative check")
+    report.note = "; ".join(notes)
     for i, (a, n, x) in enumerate(zip(analytic, numeric, args)):
-        a = a.astype(np.float64).reshape(np.shape(x))
+        a = a.astype(np.float64)
         n = np.asarray(n, dtype=np.float64)
-        abs_err = float(np.max(np.abs(a - n))) if a.size else 0.0
+        err = np.abs(a - n)
+        abs_err = float(np.max(err, initial=0.0))
         denom = np.maximum(np.abs(n), atol)
-        rel_err = float(np.max(np.abs(a - n) / denom)) if a.size else 0.0
+        relative = np.divide(err, denom, out=np.zeros_like(err), where=denom != 0)
+        rel_err = float(np.max(np.where((denom == 0) & (err != 0), np.inf, relative), initial=0.0))
         ok = bool(np.allclose(a, n, rtol=rtol, atol=atol))
-        report.inputs.append(InputCheck(i, tuple(np.shape(x)), abs_err, rel_err, ok))
+        report.inputs.append(InputCheck(i, x.shape, abs_err, rel_err, ok))
     if raise_on_fail and not report.passed:
         raise AssertionError(str(report))
     return report
@@ -128,20 +193,29 @@ class CompareReport:
         )
 
 
+@_validation()
 def compare(fn_a, fn_b, *xs, rtol: float = 1e-5, atol: float = 1e-7, seed: int = 0) -> CompareReport:
     """Check that two implementations agree on outputs and on VJPs at ``xs``."""
     a, b = as_diff_function(fn_a), as_diff_function(fn_b)
     rng = np.random.default_rng(seed)
     args = [_np(x) for x in xs]
+    _validate_args(args, rtol, atol)
     oa = [_np(o) for o in a.eval(*args)]
     ob = [_np(o) for o in b.eval(*args)]
-    if len(oa) != len(ob) or any(x.shape != y.shape for x, y in zip(oa, ob)):
+    if not _matches_layout(oa, ob) or not _checkable(oa) or not _checkable(ob):
         return CompareReport(a.name, b.name, float("inf"), float("inf"), False)
-    val_err = max((float(np.max(np.abs(x - y))) if x.size else 0.0) for x, y in zip(oa, ob)) if oa else 0.0
+
+    def max_error(left, right):
+        return max(float(np.max(np.abs(x.astype(np.float64) - y.astype(np.float64)), initial=0.0))
+                   for x, y in zip(left, right))
+
+    val_err = max_error(oa, ob)
     cts = _random_like(rng, oa)
     ga = [_np(g) for g in a.vjp_function.eval(*args, *cts)]
     gb = [_np(g) for g in b.vjp_function.eval(*args, *cts)]
-    grad_err = max((float(np.max(np.abs(x - y))) if np.size(x) else 0.0) for x, y in zip(ga, gb)) if ga else 0.0
+    if not _matches_layout(ga, args) or not _matches_layout(gb, args) or not _finite(ga) or not _finite(gb):
+        return CompareReport(a.name, b.name, val_err, float("inf"), False)
+    grad_err = max_error(ga, gb)
     ok = all(np.allclose(x, y, rtol=rtol, atol=atol) for x, y in zip(oa, ob)) and all(
         np.allclose(x, y, rtol=rtol, atol=atol) for x, y in zip(ga, gb)
     )

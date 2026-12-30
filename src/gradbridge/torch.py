@@ -42,7 +42,7 @@ import torch._dynamo  # noqa: F401  (see note above)
 from torch._functorch import eager_transforms as _transforms
 
 from . import _convert
-from ._core import DiffFunction, MaxOrderError, Spec, _as_tuple, as_diff_function, infer_n_inputs, split_primals
+from ._core import DiffFunction, MaxOrderError, Spec, _as_tuple, _checking, as_diff_function, infer_n_inputs, split_primals
 
 __all__ = ["from_torch", "to_torch"]
 
@@ -128,8 +128,8 @@ def _grads(outs, xs, cts, *, create_graph: bool, owned: bool = False):
     """
     idx = [i for i, x in enumerate(xs) if x.requires_grad]
     pairs = [(o, c) for o, c in zip(outs, cts) if isinstance(o, torch.Tensor) and o.requires_grad]
-    shape_only = getattr(_SHAPE_ONLY, "active", False)
-    if owned and not create_graph and not shape_only and pairs:
+    dry_run = getattr(_SHAPE_ONLY, "active", False) or _checking.get()
+    if owned and not create_graph and not dry_run and pairs:
         for x in xs:
             x.grad = None  # residuals may be reused (retain_graph): start from zero
         torch.autograd.backward(
@@ -139,7 +139,7 @@ def _grads(outs, xs, cts, *, create_graph: bool, owned: bool = False):
         )
         return tuple(x.grad if x.grad is not None else torch.zeros_like(x) for x in xs)
     result = [torch.zeros_like(x) for x in xs]
-    captured = _captured_leaves([o for o, _ in pairs], xs) if pairs and not shape_only else []
+    captured = _captured_leaves([o for o, _ in pairs], xs) if pairs and not dry_run else []
     if (idx or captured) and pairs:
         g = torch.autograd.grad(
             [o for o, _ in pairs],

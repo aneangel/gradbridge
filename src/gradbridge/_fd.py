@@ -23,6 +23,13 @@ def default_eps(dtype) -> float:
     return 1e-2
 
 
+def validate_eps(eps):
+    e = float(eps)
+    if not np.isfinite(e) or e <= 0:
+        raise ValueError("finite-difference eps must be finite and positive")
+    return e
+
+
 def _eval_np(fn: DiffFunction, xs):
     # copy=True: the source may return outputs that alias the inputs we perturb in place.
     return [np.array(_convert.to_numpy(o), dtype=np.float64, copy=True) for o in fn.eval(*xs)]
@@ -30,25 +37,36 @@ def _eval_np(fn: DiffFunction, xs):
 
 def fd_vjp(fn: DiffFunction, *xs, cts, eps=None):
     """Central-difference VJP of ``fn`` at ``xs`` against cotangents ``cts``."""
-    xs = [np.array(_convert.to_numpy(x)) for x in xs]
+    # reshape(-1) must be a view of the actual argument. NumPy otherwise
+    # preserves Fortran order and the perturbations land in a temporary.
+    xs = [np.array(_convert.to_numpy(x), order="C", copy=True) for x in xs]
     cts = [np.asarray(_convert.to_numpy(c), dtype=np.float64) for c in cts]
     grads = []
     for i, x in enumerate(xs):
         if not np.issubdtype(x.dtype, np.floating):
             grads.append(np.zeros(x.shape, dtype=x.dtype))
             continue
-        e = default_eps(x.dtype) if eps is None else eps
+        e = default_eps(x.dtype) if eps is None else validate_eps(eps)
         g = np.zeros(x.shape, dtype=np.float64)
         flat = x.reshape(-1)
         for k in range(flat.size):
             orig = flat[k]
             h = e * max(1.0, abs(float(orig)))
-            flat[k] = orig + h
+            hi, lo = x.dtype.type(float(orig) + h), x.dtype.type(float(orig) - h)
+            width = float(hi) - float(lo)
+            if not np.isfinite(width) or hi == orig or lo == orig:
+                raise ValueError(f"invalid finite-difference perturbation for input {i}, element {k}; "
+                                 "adjust eps or use a wider dtype")
+            flat[k] = hi
             plus = _eval_np(fn, xs)
-            flat[k] = orig - h
+            flat[k] = lo
             minus = _eval_np(fn, xs)
             flat[k] = orig
-            g.reshape(-1)[k] = sum(float(np.sum(c * (p - m))) for c, p, m in zip(cts, plus, minus)) / (2 * h)
+            if len(plus) != len(cts) or len(minus) != len(cts):
+                raise ValueError("expected one cotangent per output")
+            if any(c.shape != p.shape or p.shape != m.shape for c, p, m in zip(cts, plus, minus)):
+                raise ValueError("cotangent shape must match the corresponding output")
+            g.reshape(-1)[k] = sum(float(np.sum(c * (p - m))) for c, p, m in zip(cts, plus, minus)) / width
         grads.append(g.astype(x.dtype))
     return tuple(grads)
 
@@ -58,9 +76,13 @@ def fd_jvp(fn: DiffFunction, *xs, tangents, eps=None):
     xs = [np.asarray(_convert.to_numpy(x)) for x in xs]
     ts = [np.asarray(_convert.to_numpy(t), dtype=np.float64) for t in tangents]
     dtype = next((x.dtype for x in xs if np.issubdtype(x.dtype, np.floating)), np.dtype("float64"))
-    e = default_eps(dtype) if eps is None else eps
+    if len(ts) != len(xs) or any(t.shape != x.shape for x, t in zip(xs, ts)):
+        raise ValueError("expected one matching tangent per input")
+    e = default_eps(dtype) if eps is None else validate_eps(eps)
     plus = _eval_np(fn, [x + e * t if np.issubdtype(x.dtype, np.floating) else x for x, t in zip(xs, ts)])
     minus = _eval_np(fn, [x - e * t if np.issubdtype(x.dtype, np.floating) else x for x, t in zip(xs, ts)])
+    if len(plus) != len(minus) or any(p.shape != m.shape for p, m in zip(plus, minus)):
+        raise ValueError("output structure changed during finite differences")
     return tuple(((p - m) / (2 * e)).astype(dtype) for p, m in zip(plus, minus))
 
 

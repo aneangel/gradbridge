@@ -476,6 +476,9 @@ def to_warp(x, dtype=None, requires_grad=False, device=None):
     fw = framework_of(x)
     if fw == "warp" and not requires_grad and (dtype is None or x.dtype == dtype):
         return x if device is None else x.to(device)
+    # DLPack device conversion needs a live Warp runtime, including on
+    # the first CPU call. Resolve the destination before importing a buffer.
+    destination = wp.get_device(device)
     if fw == "torch" and x.is_cuda:
         src = x.detach()
         if not src.is_contiguous():
@@ -483,7 +486,7 @@ def to_warp(x, dtype=None, requires_grad=False, device=None):
         _warp_after_torch(src.device)
         # requires_grad=False: never wrap the tensor's own .grad (see the docstring).
         a = wp.from_torch(src, dtype=dtype, requires_grad=False)
-        a = a.to(wp.get_device(device))
+        a = a.to(destination)
         if requires_grad:
             a.requires_grad = True
         return a
@@ -506,10 +509,10 @@ def to_warp(x, dtype=None, requires_grad=False, device=None):
         else:
             # Warp code commonly allocates on the default device, so inputs must land there
             # too; this is a no-op (still zero-copy) when the source already lives there.
-            a = a.to(wp.get_device(device))
+            a = a.to(destination)
             if requires_grad:
                 a.requires_grad = True
             return a
     a = np.ascontiguousarray(to_numpy(x))
     wdtype = dtype if dtype is not None else warp_scalar_dtype(a.dtype)
-    return wp.array(a, dtype=wdtype, requires_grad=requires_grad, device=device)
+    return wp.array(a, dtype=wdtype, requires_grad=requires_grad, device=destination)

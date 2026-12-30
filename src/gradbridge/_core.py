@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import itertools
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
@@ -33,6 +34,10 @@ __all__ = [
 ]
 
 _name_counter = itertools.count()
+
+# Validation may run VJPs repeatedly. Keep it isolated from training, including
+# concurrent callers and checks nested inside another check.
+_checking = ContextVar("gradbridge_checking", default=False)
 
 
 class MaxOrderError(NotImplementedError):

@@ -178,13 +178,13 @@ def test_newton_rollout_inference_and_backward(device):
         solver = newton.solvers.SolverSemiImplicit(model)
         steps, dt = 16, 1.0 / 120.0
         states = [model.state() for _ in range(steps + 1)]
-        control, contacts = model.control(), model.contacts()
+        control = model.control()  # Free flight has no contacts. Newton 1.9 removed Model.contacts().
 
         def rollout(v):
             wp.launch(_set_velocity, dim=1, inputs=[v], outputs=[states[0].particle_qd])
             for i in range(steps):
                 states[i].clear_forces()
-                solver.step(states[i], states[i + 1], control, contacts, dt)
+                solver.step(states[i], states[i + 1], control, None, dt)
             out = wp.empty(1, dtype=wp.vec3, requires_grad=True)
             wp.launch(_position, dim=1, inputs=[states[-1].particle_q], outputs=[out])
             return out
