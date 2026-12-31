@@ -32,7 +32,8 @@ The function runs in JAX. PyTorch receives the gradient on `x` without a custom 
 ## When to use it
 
 - **Train through a simulator.** [Fit a spring with PyTorch and Warp](https://github.com/aneangel/gradbridge/blob/main/examples/spring_identification.py) or [run Warp inside JAX](https://github.com/aneangel/gradbridge/blob/main/examples/warp_sim_in_jax.py).
-- **Compile repeated calls.** In 0.4.0, `native=True` lets JAX or PyTorch compile supported arithmetic, reductions, matrix operations and fixed iterations from the other framework.
+- **Compile repeated calls.** `native=True` lets JAX or PyTorch compile supported arithmetic, reductions, matrix operations and fixed iterations from the other framework.
+- **Differentiate a rollout.** [Capture a Warp simulation and its backward pass](https://github.com/aneangel/gradbridge/blob/main/docs/guide.md#multi-step-warp-rollouts) in one CUDA graph. A specialized CartPole kernel combines both passes.
 - **Reuse a fixed matrix.** The optional [CUDA solvers](https://github.com/aneangel/gradbridge/blob/main/docs/guide.md#reuse-fixed-systems-across-simulation-steps) compute first-order gradients and reuse dense or tridiagonal factors across steps. They require a CUDA toolkit and C++ compiler.
 
 Supported GPU paths share device buffers. NumPy runs on the host and uses finite differences unless you supply derivatives. Check the [support matrix](https://github.com/aneangel/gradbridge/blob/main/docs/guide.md#what-works) for batching and higher derivatives.
