@@ -313,3 +313,35 @@ def test_gradient_buffer_fallback():
     assert adapter._gradient_buffers(tape, x.device) is None
     tape.gradients[0] = x.grad[::2]
     assert adapter._gradient_buffers(tape, x.device) is None
+
+
+def test_time_major_controls():
+    jax = pytest.importorskip("jax")
+    if not any(d.platform == "gpu" for d in jax.devices()):
+        pytest.skip("no GPU for JAX")
+    jax.config.update("jax_enable_x64", True)
+    states = [wp.ones(5, dtype=wp.float64, device="cuda", requires_grad=True) for _ in range(8)]
+    example = wp.ones((7, 5), dtype=wp.float64, device="cuda")
+
+    def step(src, control, dst):
+        wp.launch(_step, dim=5, inputs=[control, src], outputs=[dst], device=src.device)
+
+    with pytest.raises(ValueError, match="distinct"):
+        gb.capture_warp_rollout(step, states[:1] * 8, example, lambda last: last)
+    run = jax.jit(gb.capture_warp_rollout(step, states, example, lambda last: last))
+    rng = np.random.default_rng(13)
+    for scale in (1, -1, 0):
+        u = rng.uniform(0.3, 1.5, (7, 5))
+        seed = scale * rng.normal(size=5)
+        values = [np.ones(5)]
+        for force in u:
+            x = values[-1]
+            values.append(np.sin(x) * force + 0.5 * x)
+        grad = np.empty_like(u)
+        adj = seed
+        for k in reversed(range(len(u))):
+            grad[k] = adj * np.sin(values[k])
+            adj = adj * (u[k] * np.cos(values[k]) + 0.5)
+        y, g = run(jax.device_put(u), jax.device_put(seed))
+        np.testing.assert_allclose(np.asarray(y), values[-1], atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(np.asarray(g), grad, atol=1e-12, rtol=1e-12)

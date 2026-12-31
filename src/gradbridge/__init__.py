@@ -36,6 +36,7 @@ __all__ = [
     "from_jax",
     "from_tf",
     "from_numpy",
+    "capture_warp_rollout",
     "capture_warp_vjp",
     "from_warp",
     "to_torch",
@@ -106,6 +107,13 @@ def from_numpy(fn, **kwargs):
     from .numpy import from_numpy as _f
 
     return _f(fn, **kwargs)
+
+
+def capture_warp_rollout(step, states, controls, observe):
+    """Capture a rollout. See :func:`gradbridge.warp.capture_warp_rollout`."""
+    from .warp import capture_warp_rollout as _f
+
+    return _f(step, states, controls, observe)
 
 
 def capture_warp_vjp(fn, *examples):

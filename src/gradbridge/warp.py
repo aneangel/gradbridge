@@ -23,7 +23,7 @@ import warp as wp
 from . import _convert
 from ._core import DiffFunction, _as_tuple, as_diff_function, infer_n_inputs, split_primals
 
-__all__ = ["capture_warp_vjp", "from_warp", "to_warp", "invalidate_residuals"]
+__all__ = ["capture_warp_rollout", "capture_warp_vjp", "from_warp", "to_warp", "invalidate_residuals"]
 
 _FIRST_ORDER_ONLY = "Warp's Tape computes first-order adjoints only (no gradient-of-gradient)"
 
@@ -298,6 +298,29 @@ def _zero_gradients(tape, *, scan=False, plan=None):
             remaining.zero()
             return
     tape.zero()
+
+
+def capture_warp_rollout(step, states, controls, observe):
+    """Capture a fixed-length rollout and its terminal VJP as one JAX call.
+
+    Allocate one independent state per time boundary. Each call to
+    ``step(src, control, dst)`` must write the next state without changing
+    earlier values needed by the adjoint. ``observe(last)`` selects the
+    differentiable outputs. Controls are time-major CUDA Warp arrays.
+    The scratch and replay rules of :func:`capture_warp_vjp` apply.
+    """
+    states = tuple(states)
+    if not isinstance(controls, wp.array) or controls.ndim < 2 or controls.shape[0] < 1:
+        raise ValueError("expected time-major controls with at least one step")
+    if len(states) != controls.shape[0] + 1 or len(set(map(id, states))) != len(states):
+        raise ValueError("expected one distinct state per time boundary")
+
+    def rollout(u):
+        for t, dst in enumerate(states[1:]):
+            step(states[t], u[t], dst)
+        return observe(states[-1])
+
+    return capture_warp_vjp(rollout, controls)
 
 
 def capture_warp_vjp(fn: Callable, *examples: wp.array):

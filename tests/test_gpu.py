@@ -1254,3 +1254,43 @@ def test_capture_warp_custom_adjoint(dtype):
         value, grad = call(inputs, seed)
         np.testing.assert_array_equal(np.asarray(value), np.asarray(inputs))
         np.testing.assert_array_equal(np.asarray(grad), np.asarray(seed))
+
+
+@pytest.mark.parametrize("steps", [1, 17, 64])
+def test_fused_cartpole(steps):
+    from gradbridge.cartpole import capture_cartpole
+
+    require_gpu("jax", "warp")
+    rng = np.random.default_rng(983)
+    initial = rng.normal(size=(7, 3))
+    state = wp.array(initial, device="cuda:0")
+    params = dict(cart_mass=1.1, pole_mass=0.25, com=0.4, pole_inertia=0.03, dt=0.01)
+    run = jax.jit(capture_cartpole(state, steps, **params))
+    u = rng.normal(size=(steps, 7, 1)).astype(np.float32)
+
+    def simulate(forces):
+        q, v, w = initial.T
+        for row in forces:
+            mass = np.zeros((7, 2, 2))
+            mass[:, 0, 0], mass[:, 1, 1] = 1.35, 0.07
+            mass[:, 0, 1] = mass[:, 1, 0] = 0.1 * np.cos(q)
+            rhs = np.stack((row[:, 0] + 0.1 * np.sin(q) * w**2, 0.981 * np.sin(q)), axis=1)
+            a, b = np.linalg.solve(mass, rhs[:, :, None])[:, :, 0].T
+            v, w = v + 0.01 * a, w + 0.01 * b
+            q = q + 0.01 * w
+        return np.column_stack((v, w))
+
+    for scale in (1, -1, 0):
+        seed = (scale * rng.normal(size=(7, 2))).astype(np.float32)
+        args = jax.device_put((u, seed), gpu_device())
+        with jax.transfer_guard("disallow"):
+            y, g = jax.block_until_ready(run(*args))
+        assert y.device == g.device == gpu_device()
+        np.testing.assert_allclose(np.asarray(y), simulate(u), atol=1e-7, rtol=1e-7)
+        direction = rng.normal(size=u.shape)
+        delta = 1e-5 * direction
+        fd = ((simulate(u + delta) - simulate(u - delta)) * seed).sum(axis=1) / 2e-5
+        np.testing.assert_allclose((np.asarray(g) * direction).sum(axis=(0, 2)), fd, atol=1e-7, rtol=1e-6)
+        u = -u
+    with pytest.raises(ValueError, match="controls"):
+        run(args[0][:-1], args[1])
