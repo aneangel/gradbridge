@@ -61,6 +61,12 @@ def to_numpy(x) -> np.ndarray:
     if fw == "tensorflow":
         return x.numpy()
     if fw == "warp":
+        if x.device.is_cuda:
+            import warp as wp
+
+            # Warp's numpy() reads on the default stream. A nonblocking producer
+            # (e.g. XLA's vmap loop) may still be writing this iteration's input.
+            wp.synchronize_stream(wp.get_stream(x.device))
         return x.numpy()
     return np.asarray(x)
 
