@@ -646,6 +646,83 @@ If capture fails (for example, your function reads an array on the host), gradbr
 and runs that function without graphs. Check a new function once with `gb.gradcheck` or against
 `capture=False` before relying on it.
 
+### One CUDA graph for a Warp value and its VJP
+
+If the output cotangent is available before the forward pass, submit the entire
+step and its custom adjoint together. For a single control and velocity output:
+
+```python
+# step(control) launches Warp work and returns a differentiable velocity array.
+example = wp.zeros((4, 1), dtype=wp.float32, device="cuda:0")
+evaluate = jax.jit(gb.capture_warp_vjp(step, example))
+velocity, dcontrol = evaluate(control, velocity_cotangent)
+```
+
+Pass all primals first, then one cotangent per output. Results are the outputs
+followed by one gradient per primal. This is an explicit first-order operation.
+Use the ordinary JAX bridge when a downstream loss determines the seed.
+
+* Supply contiguous float32 or float64 example arrays with fixed shapes. Setup
+  executes both passes and synchronizes once. Warp captures on XLA's stream
+  and caches graphs by buffer address. New addresses may trigger recapture.
+* Keep inputs read-only and give each callable its own simulation scratch.
+  Run on one CUDA device without concurrent use. Sharing mutable state across
+  graphs can invalidate a custom adjoint. Only returned arrays are observable.
+* Keep scalars and launch order fixed. Tape callbacks must enqueue GPU work on
+  the current stream. CPU decisions and Python side effects do not replay.
+  The callable requires capture support and propagates capture errors.
+
+See the [CartPole comparison](../benchmarks/WARP_RESULTS.md#whole-graph-cartpole).
+
+### Multi-step Warp rollouts
+
+Use `gb.capture_warp_rollout(step, states, example, observe)` to record a
+fixed number of steps and the terminal pullback together. Give it a time-major
+CUDA Warp array and one independently allocated state per time boundary.
+The callable returns the observed outputs and the gradient for every control.
+
+```python
+import copy
+
+def step(src, control, dst):
+    # The backward rule reads the recorded state's control binding.
+    bound = copy.copy(src)
+    bound.ctrl = control
+    mjw.step(model, bound, dst)
+
+example = wp.zeros((steps, worlds, 1), device="cuda:0", dtype=wp.float32)
+run = jax.jit(gb.capture_warp_rollout(step, states, example, lambda last: last.qvel))
+velocity, dforces = run(forces, velocity_seed)
+```
+
+Do not reuse a pair of alternating buffers. Distinct state objects can still
+share arrays, so check the storage as well. This interface keeps the original
+simulator's kernels and adjoints. It inherits the fixed-shape, stream and
+scratch requirements above.
+
+For frictionless, contact-free CartPole with a direct horizontal force,
+`gradbridge.cartpole.capture_cartpole` fuses the velocity rollout and control
+pullback into one CUDA kernel. The pole angle is measured from upright.
+The initial cart position drops out of these equations.
+
+```python
+from gradbridge.cartpole import capture_cartpole
+
+# Each row contains angle, cart velocity and pole angular velocity.
+initial = wp.array(initial_rows, dtype=wp.float64, device="cuda:0")
+run = jax.jit(capture_cartpole(
+    initial, steps, cart_mass=1.0, pole_mass=0.2, com=0.5,
+    pole_inertia=model_cpu.body_inertia[2, 1], dt=0.02,
+))
+velocity, dforces = run(forces, velocity_seed)
+```
+
+The factory snapshots the initial state. Supply float32 forces of shape
+`(steps, worlds, 1)` and float32 seeds of shape `(worlds, 2)`. Only the
+control derivative is returned. Each world stores four float64 values per
+step for the reverse sweep. Use a separate callable for concurrent streams.
+See [rollout measurements](../benchmarks/WARP_RESULTS.md#multi-step-cartpole).
+
 ### External writes to Warp intermediates
 
 Later bridged Warp calls automatically invalidate cached tapes whose memory they may have

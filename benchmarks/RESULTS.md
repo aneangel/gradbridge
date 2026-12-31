@@ -1,6 +1,476 @@
 # gradbridge benchmarks
 
+See the [tiled reduction and Warp comparisons](WARP_RESULTS.md) for updated 256-step measurements and external correctness checks.
+
+## GPU-resident dense trajectories
+
+The [resident interface](../docs/guide.md#keep-a-dense-trajectory-on-the-gpu)
+returns the terminal state and gradients for A, the initial state and
+all increments. The fixed matrix is reused throughout the trajectory
+and the terminal cotangent is given. The local-step timings later on
+this page compute different outputs and use different wait boundaries.
+
+### Workload and accuracy
+
+Each step solves A X[t] = S[t], then adds the increment to get S[t+1].
+The adjoint solves Aᵀ V[t] = V[t+1] from the given terminal cotangent.
+The CUDA kernel advances both recurrences at once. A separate compensated
+reduction forms −Σ V[t] X[t]ᵀ. Two histories cost O(batch × steps × order)
+in addition to matrices, gradients, inputs and temporary storage.
+The order-64 kernel uses 128 threads per system, dropping to 64 for
+batches of at least 512 with at least 64 steps. These are empirical
+choices for the RTX 5090.
+
+The standard matrix is A = 1.005 I + 0.012 R Rᵀ / n with Gaussian R.
+The pivoted case exchanges the first two rows. The ill-conditioned case
+sets A[0,0] to 10⁸. The growing case multiplies the standard matrix by
+0.91, so its inverse amplifies the state. All use FP64 and two right-hand
+sides. Each measured implementation checks all four outputs against a
+separate SciPy pivoted LU reference with transpose solves, including
+a per-system relative L2 check before timing and a grouped recheck after.
+The tolerance is 2 × 10⁻¹². These problems are within FP64 range. Separate
+GPU tests use exact expectations for cancellation, monitor range failures
+and check rejection of singular inputs. LU agreement alone can miss
+roundoff shared by the reference and the solver.
+
+### Timing protocol
+
+RTX 5090, driver 620.70.10, PyTorch 2.15.0+cu132 and JAX 0.12.0.1.
+The native controls include an inverse, a Cholesky-derived inverse, two
+triangular solves and an optimized inverse with a compiled step on PyTorch
+or four-way unrolling on JAX. PyTorch also compiles blocks of 4 and 12
+steps for short trajectories or 4, 8 and 16 otherwise. JAX also tests
+8, 16 and 32 steps of scan unrolling with batch-major and time-major
+contractions. Symmetric matrices allow a shared multiply. The pivoted
+family uses separate transpose multiplies and excludes Cholesky.
+All PyTorch variants use CUDA graph replay. All JAX variants use JIT.
+
+Each cell uses 44 rotating paired rounds, each with two submissions,
+one completion wait and division by two. Both submissions are retained.
+Native time is the lowest native median for each workload and mode.
+Ratios divide native time by Gradbridge time. Intervals use 4,000 paired
+bootstrap samples with native selection repeated in each draw. They
+measure variation within one run on one device. The two latency columns
+include preparing from a device matrix. Reuse starts with prepared factors.
+Compilation, initial graph capture, transfers, reference checks and the
+optional history diagnostics are excluded. Pivot checks, compensation
+and device-side solver selection are included.
+
+| Family | Seed | Framework | Batch × order × steps | Native µs | GB µs | With preparation [95%] | Reuse [95%] |
+|---|---|---|---|---:|---:|---:|---:|
+| standard | 2243 | jax | 256 × 32 × 12 | 241.2 | 189.6 | 1.272 [1.242, 1.299] | 0.786 [0.763, 0.797] |
+| standard | 2243 | torch | 256 × 32 × 12 | 358.4 | 146.6 | 2.444 [2.442, 2.447] | 1.828 [1.825, 1.831] |
+| standard | 2243 | jax | 128 × 64 × 12 | 480.1 | 298.5 | 1.608 [1.582, 1.614] | 0.748 [0.726, 0.752] |
+| standard | 2243 | torch | 128 × 64 × 12 | 675.0 | 260.2 | 2.595 [2.589, 2.604] | 2.131 [2.124, 2.132] |
+| standard | 2243 | jax | 64 × 128 × 12 | 1133.9 | 949.5 | 1.194 [1.181, 1.202] | 0.567 [0.556, 0.574] |
+| standard | 2243 | torch | 64 × 128 × 12 | 1628.4 | 894.7 | 1.820 [1.743, 1.874] | 1.745 [1.742, 1.753] |
+| standard | 2243 | jax | 32 × 64 × 64 | 599.6 | 561.6 | 1.068 [1.049, 1.090] | 0.746 [0.732, 0.754] |
+| standard | 2243 | torch | 32 × 64 × 64 | 1232.9 | 506.6 | 2.434 [2.160, 2.437] | 2.371 [2.369, 2.372] |
+| standard | 2243 | jax | 128 × 64 × 64 | 985.1 | 1051.5 | 0.937 [0.922, 0.944] | 0.691 [0.674, 0.698] |
+| standard | 2243 | torch | 128 × 64 × 64 | 2284.0 | 995.7 | 2.294 [2.170, 2.340] | 2.171 [1.985, 2.205] |
+| standard | 2243 | jax | 512 × 64 × 64 | 3119.8 | 3935.8 | 0.793 [0.767, 0.822] | 0.528 [0.516, 0.562] |
+| standard | 2243 | torch | 512 × 64 × 64 | 8614.3 | 3912.8 | 2.202 [2.134, 2.263] | 2.117 [2.008, 2.200] |
+| standard | 2243 | jax | 32 × 64 × 256 | 1472.5 | 1927.0 | 0.764 [0.737, 0.803] | 0.684 [0.664, 0.708] |
+| standard | 2243 | torch | 32 × 64 × 256 | 4589.5 | 1932.6 | 2.375 [2.238, 2.482] | 2.541 [2.312, 2.547] |
+| standard | 3457 | jax | 256 × 32 × 12 | 240.5 | 184.3 | 1.305 [1.288, 1.312] | 0.770 [0.761, 0.773] |
+| standard | 3457 | torch | 256 × 32 × 12 | 359.9 | 147.2 | 2.445 [2.440, 2.447] | 1.827 [1.825, 1.829] |
+| standard | 3457 | jax | 128 × 64 × 12 | 482.5 | 301.1 | 1.602 [1.589, 1.612] | 0.752 [0.740, 0.755] |
+| standard | 3457 | torch | 128 × 64 × 12 | 677.0 | 261.1 | 2.593 [2.580, 2.605] | 2.136 [2.131, 2.137] |
+| standard | 3457 | jax | 64 × 128 × 12 | 1134.3 | 947.8 | 1.197 [1.187, 1.202] | 0.555 [0.540, 0.567] |
+| standard | 3457 | torch | 64 × 128 × 12 | 1569.5 | 899.0 | 1.746 [1.683, 1.842] | 1.746 [1.744, 1.757] |
+| standard | 3457 | jax | 32 × 64 × 64 | 567.1 | 553.2 | 1.025 [1.017, 1.034] | 0.681 [0.677, 0.684] |
+| standard | 3457 | torch | 32 × 64 × 64 | 1301.7 | 508.5 | 2.560 [2.432, 2.601] | 2.369 [2.364, 2.372] |
+| standard | 3457 | jax | 128 × 64 × 64 | 994.6 | 1053.8 | 0.944 [0.916, 0.949] | 0.700 [0.680, 0.712] |
+| standard | 3457 | torch | 128 × 64 × 64 | 2291.2 | 1028.9 | 2.227 [2.154, 2.330] | 2.033 [1.919, 2.177] |
+| standard | 3457 | jax | 512 × 64 × 64 | 3283.1 | 3982.4 | 0.824 [0.767, 0.844] | 0.552 [0.526, 0.578] |
+| standard | 3457 | torch | 512 × 64 × 64 | 8490.8 | 4000.7 | 2.122 [2.057, 2.224] | 2.110 [2.050, 2.213] |
+| standard | 3457 | jax | 32 × 64 × 256 | 1335.6 | 1833.3 | 0.729 [0.677, 0.735] | 0.627 [0.621, 0.632] |
+| standard | 3457 | torch | 32 × 64 × 256 | 4471.2 | 1882.5 | 2.375 [2.256, 2.467] | 2.406 [2.198, 2.459] |
+| growing | 2243 | jax | 32 × 32 × 12 | 171.1 | 94.4 | 1.812 [1.784, 1.826] | 1.128 [1.110, 1.159] |
+| ill | 2243 | jax | 32 × 32 × 12 | 174.2 | 272.6 | 0.639 [0.634, 0.643] | 0.420 [0.413, 0.425] |
+| pivoted | 2243 | jax | 32 × 32 × 12 | 192.2 | 258.1 | 0.745 [0.732, 0.747] | 0.517 [0.505, 0.521] |
+| growing | 2243 | torch | 32 × 32 × 12 | 226.8 | 59.0 | 3.842 [3.830, 3.863] | 3.064 [3.060, 3.092] |
+| ill | 2243 | torch | 32 × 32 × 12 | 226.5 | 234.2 | 0.967 [0.965, 0.969] | 0.696 [0.687, 0.704] |
+| pivoted | 2243 | torch | 32 × 32 × 12 | 325.1 | 221.4 | 1.468 [1.466, 1.469] | 1.252 [1.252, 1.253] |
+
+### Kernel changes
+
+The reduction loads both RHS values together and unrolls four time
+steps. It chooses the larger operand by magnitude before calculating
+the rounding correction. The order of summation, residuals of both
+products and rescaling for overflowing products are preserved.
+
+A warp selects the largest absolute LU pivot, breaking ties by the
+lowest row index. Orders 32 and 64 use a shared-memory panel. Order
+128 uses the output buffer. Factorization saves the final permutation
+once. Separate warps advance the two primal and two transpose RHS
+columns, gathering primal inputs and scattering adjoints. The smaller
+two-warp launch processes a second column per warp.
+
+CUDA event measurements isolated each stage on one stream. The table
+shows median microseconds from 15 paired rounds of three launches,
+after three warm-up rounds. Each row compares the previous compensated
+implementation with the optimized kernels on identical inputs. These
+isolated timings exclude framework work. They cannot be added to the
+end-to-end results.
+
+| Kernel | Batch × order × steps | Previous µs | Optimized µs |
+|---|---|---:|---:|
+| Matrix gradient | 128 × 64 × 64 | 870.25 | 694.39 |
+| Matrix gradient | 512 × 64 × 64 | 3464.20 | 2810.29 |
+| Matrix gradient | 32 × 64 × 256 | 1120.50 | 853.79 |
+| Pivoted factorization | 32 × 32 × 12 | 59.36 | 38.83 |
+| Pivoted factorization | 32 × 64 × 12 | 239.32 | 112.39 |
+| Pivoted factorization | 16 × 128 × 12 | 1813.97 | 1115.52 |
+| Pivoted trajectory | 32 × 32 × 12 | 344.46 | 159.01 |
+| Pivoted trajectory | 32 × 64 × 12 | 935.24 | 477.80 |
+| Pivoted trajectory | 16 × 128 × 12 | 3266.92 | 1911.30 |
+
+Primal and adjoint histories, final states and matrix gradients agreed
+exactly across the eight profiled workloads. The tests also cover cyclic
+permutations with tied pivots and an exact dyadic reference.
+
+### Results and limits
+
+On 30 December 2026 Gradbridge beat the fastest tested PyTorch controls
+on all 14 standard comparisons, by 1.75–2.59× with preparation and
+1.75–2.54× with reuse. With preparation it beat JAX in eight of 14
+cases, covering the 12-step runs and batch 32 at order 64 over 64 steps.
+Native JAX led the other six and all 14 standard reuse comparisons.
+Gradbridge beat both native controls on the growing family and PyTorch
+on the pivoted family. Both frameworks led on the ill-conditioned case.
+
+Compared with the previous compensated implementation, the median
+speedup across 28 standard rows was 1.12× with preparation and 1.15×
+with reuse. The pivoted family improved by 1.83–1.95× with preparation
+and the ill-conditioned family by 1.77–1.90×. These compare separate
+runs, so the within-run intervals above do not apply to those changes.
+Preparation-inclusive throughput peaked at 20.95 million system steps/s
+for order 32, batch 256 and 12 steps. For order 64 over 64 steps,
+the peak rose from 6.99 to 8.37 million system steps/s. Each rate counts
+batch × steps per trajectory including the pullback.
+
+The 34 rows contain 27,280 timed groups. The largest per-system relative
+L2 error among Gradbridge outputs was 9.77 × 10⁻¹⁴ on standard inputs
+and at most 5.42 × 10⁻¹⁵ on the three additional families. The saved
+grouped error metrics for Gradbridge matched the previous run in every
+case. These measurements cover fixed matrices, a known terminal
+cotangent and the tested compilation settings on one device.
+
+### Diagnostics and GPU residency
+
+An additional seed-2243 check alternated 32 timed single submissions per
+mode with preparation. Enabling diagnostics left all four outputs
+bitwise unchanged. The largest per-system relative solve residual was
+2.61 × 10⁻¹⁵ or less. The extra matrix products and reductions add cost.
+
+| Framework | Batch × order × steps | Default µs | With diagnostics µs |
+|---|---|---:|---:|
+| PyTorch | 128 × 64 × 64 | 1007.5 | 1460.7 |
+| JAX | 128 × 64 × 64 | 1094.9 | 1688.5 |
+| PyTorch | 32 × 64 × 256 | 1790.9 | 2222.2 |
+| JAX | 32 × 64 × 256 | 1858.0 | 2167.9 |
+
+Nsight Systems recorded 16 warmed host submission ranges at
+128 × 64 × 12, covering standard inputs and a mixed batch with
+half the matrices on pivoted LU. The two frameworks each ran with
+and without diagnostics. Each range contained one graph launch, zero
+host synchronization calls and zero observed copies. JAX still
+scheduled stream dependencies and host callbacks. The application
+waited outside the markers. Compute Sanitizer memcheck reported zero
+errors on the separate PyTorch graph replay test. The largest scaled
+complex-step discrepancy on nine replay checks was 2.04 × 10⁻¹⁴.
+Racecheck reported zero hazards for the LU fallback at orders 32, 64
+and 128 on mixed inputs. The strict suite
+passed 759 tests and the spring example recovered stiffness 4.0.
+
+### Reproduction
+
+```sh
+export PYTHONPATH=src:. XLA_PYTHON_CLIENT_PREALLOCATE=false
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 TORCHINDUCTOR_COMPILE_THREADS=2
+for seed in 2243 3457; do
+    python -m benchmarks.bench_resident "run$seed.jsonl" --seed "$seed" --rounds 44
+done
+for family in pivoted ill growing; do
+    python -m benchmarks.bench_resident "$family.jsonl" --seed 2243 --rounds 44 --family "$family" --cases 32x32x12
+done
+nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=sqlite -o trace python -m benchmarks.profile_resident
+python validate_5090.py
+```
+
+## Dense CUDA timings including setup
+
+On the RTX 5090, Gradbridge reduced total time for all 12 PyTorch
+comparisons by a factor of 1.29–1.73. The 95% intervals for these
+speedups were all above 1. With JAX, Gradbridge had the lower total
+median in 7 of 12 comparisons. Three intervals favored Gradbridge,
+four favored native JAX and five included parity. Native JAX was faster
+at order 32 and had the lower median for every warm step measurement.
+For a long simulation with fixed matrices the step cost matters more
+than the one-time planning advantage.
+
+The planner uses symmetric elimination in FP64 for qualifying fixed
+batches. It checks symmetry and diagonal dominance during inversion
+and discards the result if the batch fails inspection. Torch applies
+the inverse to four columns and computes the pullback in one kernel.
+JAX uses an XLA matrix product and a rank-two update. See the
+[planner guide](../docs/guide.md#choose-precision-and-a-dense-solver)
+for supported sizes, precision selection and fallbacks.
+
+### Comparison protocol
+
+Measurements were taken on 30 December 2026 with driver 620.70.10,
+PyTorch 2.15.0+cu132, JAX 0.12.0.1 and highest matmul precision.
+Each batch contains 256, 128 or 64 matrices at orders 32, 64 or 128
+respectively. The matrices are symmetric positive definite and fixed
+over 12 steps. The two-column cotangent W is known before each solve.
+Each step returns X, the full matrix gradient −V Xᵀ, the RHS gradient V
+and the next state X + 0.002 times a fixed load. These are local VJPs.
+
+We time six native controls with the same inputs and outputs. Two
+combine the state and adjoint in a pivoted LU or Cholesky solve.
+Four precompute an inverse in FP64 via LU or Cholesky, then use either
+a matrix product or two explicit outer products for the gradient.
+The inverse paths multiply in FP64 and round X and V to the requested
+I/O precision before computing the gradient. The controls know the
+matrix structure in advance. The planner checks it at runtime.
+Each comparison uses the fastest measured native median for that metric.
+
+The total is a directly timed preparation from A plus 12 steps. This
+includes rebuilding the Gradbridge plan and all host checks. Step time
+uses an already prepared snapshot. Both modes synchronize every step.
+JAX jit and Torch full-graph compilation, initial library builds and
+warmup are excluded. Each seed uses 56 paired rounds with rotating and
+reversing method order and alternating timing modes. Intervals are the
+2.5th and 97.5th percentiles of 4,000 paired bootstrap samples,
+reselecting the best native control within each draw. They describe
+variation within the run on one GPU. Ratios above 1 favor Gradbridge.
+
+| Seed | Order | I/O | Framework | Native µs/step | GB µs/step | Native total µs | GB total µs | Total speedup [95% interval] |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 761 | 32 | FP32 | JAX | 56.8 | 57.5 | 827.6 | 947.9 | 0.873 [0.849, 0.886] |
+| 761 | 32 | FP32 | Torch | 49.8 | 39.7 | 827.8 | 643.4 | 1.286 [1.205, 1.324] |
+| 761 | 32 | FP64 | JAX | 56.8 | 62.2 | 815.6 | 980.9 | 0.832 [0.798, 0.874] |
+| 761 | 32 | FP64 | Torch | 49.2 | 39.3 | 815.3 | 608.3 | 1.340 [1.258, 1.365] |
+| 761 | 64 | FP32 | JAX | 74.1 | 75.3 | 1207.0 | 1158.3 | 1.042 [1.018, 1.054] |
+| 761 | 64 | FP32 | Torch | 63.6 | 43.9 | 1153.7 | 711.1 | 1.622 [1.527, 1.641] |
+| 761 | 64 | FP64 | JAX | 76.1 | 76.9 | 1226.4 | 1218.0 | 1.007 [0.982, 1.028] |
+| 761 | 64 | FP64 | Torch | 63.2 | 40.6 | 1150.0 | 665.0 | 1.729 [1.665, 1.749] |
+| 761 | 128 | FP32 | JAX | 83.0 | 84.5 | 1813.6 | 1753.7 | 1.034 [1.005, 1.066] |
+| 761 | 128 | FP32 | Torch | 90.5 | 74.8 | 1975.8 | 1495.1 | 1.321 [1.307, 1.345] |
+| 761 | 128 | FP64 | JAX | 88.0 | 90.1 | 1878.5 | 1791.6 | 1.049 [1.007, 1.075] |
+| 761 | 128 | FP64 | Torch | 91.8 | 63.1 | 1987.9 | 1336.0 | 1.488 [1.463, 1.501] |
+| 1321 | 32 | FP32 | JAX | 56.1 | 57.6 | 820.8 | 935.6 | 0.877 [0.855, 0.892] |
+| 1321 | 32 | FP32 | Torch | 47.9 | 39.6 | 802.4 | 619.7 | 1.295 [1.274, 1.309] |
+| 1321 | 32 | FP64 | JAX | 57.8 | 60.1 | 840.5 | 948.5 | 0.886 [0.848, 0.904] |
+| 1321 | 32 | FP64 | Torch | 47.6 | 36.8 | 788.2 | 595.2 | 1.324 [1.275, 1.344] |
+| 1321 | 64 | FP32 | JAX | 74.2 | 75.2 | 1207.7 | 1173.3 | 1.029 [0.995, 1.046] |
+| 1321 | 64 | FP32 | Torch | 61.5 | 42.7 | 1134.5 | 705.5 | 1.608 [1.522, 1.632] |
+| 1321 | 64 | FP64 | JAX | 76.7 | 77.7 | 1247.7 | 1261.9 | 0.989 [0.961, 1.032] |
+| 1321 | 64 | FP64 | Torch | 61.5 | 39.7 | 1132.5 | 661.5 | 1.712 [1.678, 1.749] |
+| 1321 | 128 | FP32 | JAX | 84.2 | 86.0 | 1812.0 | 1786.3 | 1.014 [0.996, 1.048] |
+| 1321 | 128 | FP32 | Torch | 88.7 | 74.1 | 1958.1 | 1498.2 | 1.307 [1.290, 1.331] |
+| 1321 | 128 | FP64 | JAX | 87.7 | 92.6 | 1867.7 | 1794.2 | 1.041 [0.986, 1.068] |
+| 1321 | 128 | FP64 | Torch | 89.4 | 63.1 | 1966.0 | 1332.8 | 1.475 [1.429, 1.491] |
+
+### Synchronized component profile
+
+Median microseconds over 20 warm calls at seed 421. Planning includes inspection and preparation. Apply includes X, dA and dB alone. These isolated timings exclude the state update and should not be added to estimate total latency.
+
+| Order | I/O | Framework | Plan before | Plan after | Apply before | Apply after |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 128 | FP32 | JAX | 1243.9 | 681.0 | 90.0 | 80.0 |
+| 128 | FP32 | Torch | 1007.1 | 531.0 | 96.2 | 70.8 |
+| 128 | FP64 | JAX | 1168.9 | 677.0 | 90.0 | 81.5 |
+| 128 | FP64 | Torch | 999.2 | 521.5 | 120.8 | 59.2 |
+| 64 | FP32 | JAX | 633.3 | 234.4 | 74.5 | 82.2 |
+| 64 | FP32 | Torch | 469.6 | 129.2 | 67.6 | 40.3 |
+| 64 | FP64 | JAX | 583.2 | 239.8 | 77.3 | 80.6 |
+| 64 | FP64 | Torch | 461.2 | 120.9 | 76.6 | 36.5 |
+| 32 | FP32 | JAX | 419.3 | 178.6 | 53.3 | 53.4 |
+| 32 | FP32 | Torch | 223.7 | 80.8 | 42.1 | 36.8 |
+| 32 | FP64 | JAX | 362.2 | 180.9 | 72.9 | 48.3 |
+| 32 | FP64 | Torch | 231.7 | 70.8 | 46.0 | 34.0 |
+
+### Accuracy checks
+
+The worst local relative L2 errors across state, solution and both
+gradient groups were 2.04e-7 for FP32 and 6.17e-15 for FP64, below
+the unchanged 5e-6 and 2e-12 limits. All six native variants and
+Gradbridge were checked at every step against independent NumPy solves,
+with and without rebuilding the factors.
+
+The 32 conditioning cases had worst relative error 5.10e-8 against
+the represented problem. As before, promoting an already rounded matrix
+cannot undo storage error. For the 90 terminal checks at 12, 64 and
+256 steps, maximum projected gradient errors were 1.15e-5 with local
+FP32 settings, 5.85e-7 with conservative promotion and 1.01e-13 in
+FP64. The conservative policy used FP64 outputs in 22 of 30 cases.
+Use that policy when differentiating entire trajectories. These
+timings measure local pullbacks only. The full validation run passed
+741 tests without skips and recovered spring stiffness 4.0.
+
+### Reproduction
+
+```sh
+export PYTHONPATH=src:. XLA_PYTHON_CLIENT_PREALLOCATE=false
+python -m benchmarks.profile_dense > profile.jsonl
+for seed in 761 1321; do
+    python -m benchmarks.bench_dynamics "run$seed.jsonl" --cases dense32 dense64 dense128 --rounds 56 --seed "$seed"
+done
+python -m benchmarks.check_condition condition.jsonl
+python -m benchmarks.check_horizon horizon.jsonl
+python validate_5090.py
+```
+
+## Earlier adaptive dense solves and native controls
+
+This section records the previous planner and three native controls.
+Its dense setup-inclusive comparisons were estimates. The newer dense
+comparison above times planning and execution together.
+
+These working-tree results use one GeForce RTX 5090, driver 620.70.10,
+PyTorch 2.15.0+cu132 and JAX 0.12.0.1. See the
+[planner guide](../docs/guide.md#choose-precision-and-a-dense-solver).
+The earlier 40/40 result below used two separate native solves.
+The new comparisons supersede it for symmetric systems.
+
+### What was timed
+
+The test matrices are fixed and symmetric positive definite. W is known
+before solving for X. We compare three compiled native implementations
+on the same inputs. Each computes X and V together using [B, W], then
+forms the full dA = −V Xᵀ and returns dB = V. The controls use pivoted LU,
+Cholesky, or a precomputed FP64 inverse applied in FP64. The inverse
+path rounds the solutions to the requested output precision before the
+outer product. It trades setup and memory for faster repeated application.
+It is included for these well-conditioned inputs only. Gradbridge can
+select the same native implementation. The FP32 label describes the
+input and output dtype, which can differ from internal arithmetic.
+
+Each row uses 40 paired rounds of 12 synchronized steps in rotating,
+reversing order. Compilation, warmup and initial setup are excluded from
+step time. JAX uses jit and Torch uses fullgraph compilation with static
+shapes. Both use highest matmul precision. Each step updates state and
+computes local first derivatives. The long-horizon tests below separately
+check terminal gradients. For the native comparison we take the smallest
+median, repeating that selection in each of 4,000 paired bootstrap samples.
+The 95% percentile intervals quantify within-run variability on this GPU.
+They do not account for machine-to-machine variation. For setup-inclusive
+comparisons we minimize warm median setup plus 12 times the median step
+time separately. Setup includes inspection and precision selection for
+Gradbridge. The native controls already know the structure of A.
+
+On 30 December 2026 the planner beat the fastest measured dense native
+control in 5 of 24 warm comparisons across seeds 421 and 997. Four wins
+remained after setup, all in PyTorch at order 32. Four dense timing
+intervals favored Gradbridge, six favored native and 14 included parity.
+The precomputed inverse was the fastest native control for every dense
+step. For the same workloads the new planner was 2.41–4.24× faster at
+order 128 and 1.13–2.18× faster at order 64 than the original Gradbridge
+fused LU path, measured alongside it. At order 32 that ratio ranged from
+0.89 to 1.46. These ratios exclude setup.
+
+All 16 tridiagonal and chain comparisons favored Gradbridge, including
+their paired intervals. These workloads retain the compiled native
+parallel cyclic reduction and explicit chain pullback baselines described
+below. They cover one sparse structure and one 16-link planar model.
+Worst relative L2 errors over local states, solutions and derivative
+groups were 1.38e-6 for FP32 and 4.38e-15 for FP64. The strict suite
+passed 739 tests with no skips and recovered spring stiffness 4.0.
+
+### Local step time
+
+Median microseconds per step at seed 421. Native is the fastest of the measured native controls for each framework and precision.
+
+| Workload | I/O | Native JAX | GB JAX | Native Torch | GB Torch |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Dense 32 | FP32 | 57.0 | 59.5 | 64.7 | 51.4 |
+| Dense 32 | FP64 | 81.9 | 78.8 | 59.0 | 55.8 |
+| Dense 64 | FP32 | 75.1 | 75.7 | 68.3 | 75.2 |
+| Dense 64 | FP64 | 85.5 | 89.5 | 78.9 | 86.2 |
+| Dense 128 | FP32 | 85.9 | 89.4 | 97.2 | 102.9 |
+| Dense 128 | FP64 | 98.5 | 100.0 | 121.8 | 128.6 |
+| Tridiagonal | FP32 | 115.7 | 59.4 | 66.5 | 44.6 |
+| Tridiagonal | FP64 | 214.0 | 104.2 | 108.9 | 68.6 |
+| Chain | FP32 | 117.7 | 57.9 | 146.8 | 41.9 |
+| Chain | FP64 | 239.8 | 131.9 | 196.8 | 90.6 |
+
+### Speedup and timing uncertainty
+
+Native time divided by Gradbridge time. Values above 1 favor Gradbridge. Brackets give paired 95% intervals. The last columns include one warm setup and 12 steps.
+
+| Seed | Case | I/O | JAX | Torch | JAX incl. setup | Torch incl. setup |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 421 | Dense 32 | FP32 | 0.96 [0.93, 1.01] | 1.26 [1.24, 1.40] | 0.75 | 1.19 |
+| 421 | Dense 32 | FP64 | 1.04 [1.00, 1.10] | 1.06 [1.04, 1.17] | 0.88 | 1.05 |
+| 421 | Dense 64 | FP32 | 0.99 [0.98, 1.02] | 0.91 [0.90, 1.01] | 0.85 | 0.87 |
+| 421 | Dense 64 | FP64 | 0.95 [0.94, 1.01] | 0.92 [0.91, 0.98] | 0.85 | 0.88 |
+| 421 | Dense 128 | FP32 | 0.96 [0.94, 0.98] | 0.94 [0.93, 1.00] | 0.88 | 0.93 |
+| 421 | Dense 128 | FP64 | 0.99 [0.96, 1.01] | 0.95 [0.93, 0.98] | 0.91 | 0.93 |
+| 421 | Tridiagonal | FP32 | 1.95 [1.85, 2.00] | 1.49 [1.43, 1.67] | 1.92 | 1.48 |
+| 421 | Tridiagonal | FP64 | 2.05 [2.02, 2.08] | 1.59 [1.57, 1.68] | 2.11 | 1.67 |
+| 421 | Chain | FP32 | 2.03 [1.97, 2.09] | 3.50 [3.38, 3.75] | 2.03 | 3.50 |
+| 421 | Chain | FP64 | 1.82 [1.72, 1.88] | 2.17 [2.15, 2.25] | 1.82 | 2.17 |
+| 997 | Dense 32 | FP32 | 0.95 [0.90, 0.97] | 1.24 [1.22, 1.36] | 0.74 | 1.18 |
+| 997 | Dense 32 | FP64 | 0.99 [0.96, 1.05] | 1.07 [1.05, 1.16] | 0.85 | 1.04 |
+| 997 | Dense 64 | FP32 | 1.00 [0.98, 1.02] | 0.95 [0.90, 1.01] | 0.82 | 0.90 |
+| 997 | Dense 64 | FP64 | 0.98 [0.95, 1.01] | 0.93 [0.91, 1.01] | 0.86 | 0.89 |
+| 997 | Dense 128 | FP32 | 0.95 [0.91, 0.98] | 0.94 [0.94, 0.98] | 0.85 | 0.93 |
+| 997 | Dense 128 | FP64 | 0.92 [0.85, 1.02] | 0.95 [0.94, 1.00] | 0.88 | 0.95 |
+| 997 | Tridiagonal | FP32 | 2.04 [1.92, 2.08] | 1.57 [1.44, 1.67] | 2.00 | 1.55 |
+| 997 | Tridiagonal | FP64 | 2.00 [1.98, 2.04] | 1.58 [1.56, 1.67] | 2.06 | 1.65 |
+| 997 | Chain | FP32 | 1.92 [1.88, 2.00] | 3.47 [3.40, 3.81] | 1.92 | 3.47 |
+| 997 | Chain | FP64 | 1.81 [1.78, 1.88] | 2.16 [2.13, 2.18] | 1.81 | 2.16 |
+
+### Precision and terminal gradients
+
+The condition sweep uses four 64 × 64 matrices per batch, two consumers,
+FP64, FP32, FP16 and BF16 coefficient storage and four target condition
+numbers from 1.3 to one million. Across 32 cases the worst relative L2
+error for a solution or gradient against FP64 on represented inputs was
+4.78e-8. For FP32 storage at one million, the unpromoted matrix gradient
+had 4.28e-3 error against the represented problem. FP64 promotion reduced
+it to 1.14e-11. Relative to the matrix before FP32 storage the error was
+still 1.61e-3. Some FP16 and BF16 matrices became indefinite. The planner
+then solves the represented general system. Use the original FP64 matrix
+when its small eigenvalues matter.
+
+The terminal checks compose explicit pullbacks backwards through 12, 64
+and 256 steps in each framework. Cases include positive-definite systems
+of orders 64 and 128, a nonsymmetric pivoted system of order 32, a
+137-row tridiagonal system and a 16-link chain. A separate CPU complex-step
+calculation checks eight random directions in each input group at
+step size 1e-20. Gradient error is relative L2 across those projections.
+Loss error is normalized by the larger of 1 and absolute reference loss.
+
+| Inputs and policy | Runs | FP64 outputs | Worst loss error | Worst gradient error |
+|---|---:|---:|---:|---:|
+| FP32, local policy | 30 | 0 | 1.39e-5 | 1.15e-5 |
+| FP32, conservative rollout | 30 | 22 | 7.65e-7 | 5.85e-7 |
+| FP64 | 30 | 30 | 5.02e-14 | 8.87e-14 |
+
+For conservative rollouts the dense planner uses the full horizon and
+a condition limit of 8. The diagnostic explicitly promotes tridiagonal
+trajectories longer than 32 steps. The chain stays in its input dtype.
+The largest errors for unguarded FP32 exceed the local tolerance.
+The conservative and FP64 cases enforce 5e-6 for FP32 outputs and 2e-12
+for FP64 outputs. These are sampled first-order checks. They do not
+certify higher derivatives or every input component.
+
+```sh
+export PYTHONPATH=src:. XLA_PYTHON_CLIENT_PREALLOCATE=false
+python -m benchmarks.bench_dynamics run421.jsonl --rounds 40 --seed 421
+python -m benchmarks.bench_dynamics run997.jsonl --rounds 40 --seed 997
+python -m benchmarks.check_condition condition.jsonl
+python -m benchmarks.check_horizon horizon.jsonl
+python validate_5090.py
+```
+
 ## Recurrent CUDA solvers and independent comparisons
+
+Historical comparison at revision `33a7887`. Use that checkout for the original two-solve timings and commands.
 
 Benchmarked 30 December 2026 on one GeForce RTX 5090, driver 620.70.10,
 Python 3.12.12, PyTorch 2.15.0+cu132 and JAX 0.12.0.1 at `33a7887`.
@@ -243,7 +713,7 @@ of the coefficients, RHS and cotangent from their FP64 source values.
 
 | Storage | Value, rounded inputs | dA, rounded inputs | dB, rounded inputs | Worst gradient, original |
 |---|---:|---:|---:|---:|
-| FP32 | 6.34e-8 | 9.61e-8 | 6.29e-8 | 1.03e-7 |
+| FP32 | 6.34e-8 | 9.61e-8 | 6.29e-8 | 1.02e-7 |
 | FP64 | 7.06e-17 | 1.47e-16 | 9.90e-17 | 1.47e-16 |
 | FP16 mixed | 5.47e-8 | 2.08e-4 | 5.35e-8 | 4.34e-4 |
 | BF16 mixed | 5.48e-8 | 1.67e-3 | 5.32e-8 | 3.56e-3 |
@@ -331,7 +801,7 @@ benchmark dtypes, isolating arithmetic and gradient storage error.
 | FP64 | 2.22e-16 | 1.68e-16 | 1.63e-16 | 1.68e-16 | 1.63e-16 |
 | FP32 | 2.07e-7 | 2.06e-7 | 2.06e-7 | 2.03e-7 | 2.03e-7 |
 | FP16 mixed | 2.62e-4 | 4.34e-4 | 2.64e-4 | 2.08e-4 | 2.03e-7 |
-| BF16 mixed | 2.16e-3 | 3.56e-3 | 2.15e-3 | 1.66e-3 | 2.04e-7 |
+| BF16 mixed | 2.16e-3 | 3.56e-3 | 2.15e-3 | 1.67e-3 | 2.04e-7 |
 
 FP32 and FP64 use one dtype throughout. Mixed cases store A and its
 gradient in the indicated lower precision. They cast A to FP32 and use
