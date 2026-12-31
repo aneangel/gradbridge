@@ -851,3 +851,368 @@ def test_chain_gradcheck(framework):
     b = rng.normal(size=(1, 16))
     fn = gb.from_numpy(lambda a, b: run(a, b, np.zeros_like(b))[0], vjp=lambda a, b, w: run(a, b, w)[1:])
     assert gb.gradcheck(fn, a, b, eps=1e-5, atol=1e-7, rtol=1e-6, raise_on_fail=True)
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_dense_plan(framework, dtype):
+    require_gpu(framework)
+
+    def put(t):
+        if framework == "jax":
+            return jax.device_put(t, gpu_device())
+        return torch.tensor(t, device="cuda")
+
+    def host(t):
+        return np.asarray(t) if framework == "jax" else t.cpu().numpy()
+
+    rng = np.random.default_rng(73)
+    for n in (1, 17, 32, 33, 64, 128, 129):
+        r = rng.normal(size=(2, n, n))
+        a = (np.eye(n) + 0.01 * (r @ r.swapaxes(-1, -2)) / n).astype(dtype)
+        source = put(a)
+        plan = gb.plan_dense(source, framework)
+        if n in (32, 64, 128):
+            assert plan.strategy == "sweep"
+            inv = host(plan.factors)
+            np.testing.assert_allclose(inv @ a.astype(float), np.broadcast_to(np.eye(n), a.shape), atol=2e-12)
+        elif n < 32:
+            assert plan.strategy == "fused_cholesky"
+        elif n > 128:
+            assert plan.dtype == put(a.astype(float)).dtype
+            assert plan.strategy == "combined_lu"
+        else:
+            assert plan.strategy == "symmetric_map"
+        if framework == "torch":
+            source.zero_()
+        b, w = rng.normal(size=(2, 2, n, 2)).astype(dtype)
+        x, v = [np.linalg.solve(a.astype(float), t) for t in (b, w)]
+        result = plan.apply(plan.factors, put(b), put(w))
+        for t, ref in zip(result, (x, -v @ x.swapaxes(-1, -2), v), strict=True):
+            assert t.dtype == plan.dtype
+            np.testing.assert_allclose(host(t), ref, **TOLS["float64" if n > 128 else dtype])
+        if n <= 64:
+            fused = gb.plan_dense(put(a), framework, strategy="fused")
+            assert fused.strategy == "fused_cholesky"
+            result = fused.apply(fused.factors, put(b), put(w))
+            for t, ref in zip(result, (x, -v @ x.swapaxes(-1, -2), v), strict=True):
+                np.testing.assert_allclose(host(t), ref, **TOLS[dtype])
+        with pytest.raises(ValueError, match="matching"):
+            plan.apply(plan.factors, put(b), put(w[:1]))
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+def test_dense_plan_fallback(framework):
+    require_gpu(framework)
+
+    def put(t):
+        if framework == "jax":
+            return jax.device_put(t, gpu_device())
+        return torch.tensor(t, device="cuda")
+
+    a = np.eye(3, dtype="f4")[None]
+    b = put(np.arange(6, dtype="f4").reshape(1, 3, 2))
+    assert gb.plan_dense(put(a), framework, horizon=64).dtype == put(a.astype(float)).dtype
+    for strategy in ("native", "auto"):
+        for m in (
+            np.diag([1, 1, 1e-6]),
+            np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]]),
+            np.array([[1, 0.1, 0], [0, 1, 0], [0, 0, 1]]),
+        ):
+            coeff = m.astype("f4")[None]
+            plan = gb.plan_dense(put(coeff), framework, strategy=strategy)
+            if m[2, 2] < 1:
+                assert plan.dtype == put(a.astype(float)).dtype
+            x, da, v = plan.apply(plan.factors, b, b)
+            rhs = np.arange(6).reshape(3, 2)
+            xx = np.linalg.solve(coeff[0].astype(float), rhs)
+            vv = np.linalg.solve(coeff[0].astype(float).T, rhs)
+            for t, ref in zip((x, da, v), (xx, -vv @ xx.T, vv), strict=True):
+                value = np.asarray(t) if framework == "jax" else t.cpu().numpy()
+                np.testing.assert_allclose(value[0], ref, **TOLS["float32"])
+    for bad in (a * np.nan, a * 0):
+        with pytest.raises(ValueError):
+            gb.plan_dense(put(bad), framework)
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+def test_sweep_batch_fallback(framework):
+    require_gpu(framework)
+
+    def put(t):
+        if framework == "jax":
+            return jax.device_put(t, gpu_device())
+        return torch.tensor(t, device="cuda")
+
+    def host(t):
+        return np.asarray(t) if framework == "jax" else t.cpu().numpy()
+
+    rng = np.random.default_rng(981)
+    for n in (32, 64, 128):
+        a = np.broadcast_to(np.eye(n, dtype="f4"), (3, n, n)).copy()
+        b, w = rng.normal(size=(2, 3, n, 2)).astype("f4")
+        a[1, -1, -1] = 1 / 16
+        plan = gb.plan_dense(put(a), framework, horizon=4)
+        assert plan.strategy == "sweep" and plan.condition_bound == 16
+        assert plan.dtype == put(a.astype(float)).dtype
+        for row in (0, 1, 2):
+            m = a.copy()
+            m[row, 0, -1] = 0.25
+            plan = gb.plan_dense(put(m), framework)
+            assert plan.strategy in ("fused_lu", "native_lu")
+            x = np.linalg.solve(m.astype(float), b)
+            v = np.linalg.solve(m.astype(float).swapaxes(-1, -2), w)
+            result = plan.apply(plan.factors, put(b), put(w))
+            for value, ref in zip(result, (x, -v @ x.swapaxes(-1, -2), v), strict=True):
+                np.testing.assert_allclose(host(value), ref, **TOLS["float32"])
+        a[-1, -1, -1] = 1 / 64
+        plan = gb.plan_dense(put(a), framework)
+        assert plan.strategy != "sweep" and plan.dtype == put(a.astype(float)).dtype
+        a[-1, -1, -1] = np.nan
+        with pytest.raises(ValueError, match="finite"):
+            gb.plan_dense(put(a), framework)
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+@pytest.mark.parametrize("n", [32, 64, 128])
+def test_resident_dense(framework, n):
+    require_gpu(framework)
+    prepare, rollout = gb.resident_dense(framework)
+    rng = np.random.default_rng(43)
+    a = np.broadcast_to(np.eye(n), (5, n, n)).copy()
+    a[0] *= 1.1
+    a[1] = a[1, ::-1] + 0.002 * rng.normal(size=(n, n))
+    a[2, 0, 0] = 64
+    a[3] = 0
+    a[4, 0, 1] = 0.13
+    b, w = rng.normal(size=(2, 5, n, 2))
+    inc = rng.normal(scale=0.01, size=(5, 7, n, 2))
+
+    def run(m, s, loads, g):
+        f = prepare(m)
+        return f.status, rollout(f, s, loads, g)
+
+    if framework == "jax":
+        args = [jax.device_put(t, gpu_device()) for t in (a, b, inc, w)]
+        execute = jax.jit(run)
+        execute(*args)
+        with jax.transfer_guard("disallow"):
+            status, outputs = execute(*args)
+        status = np.asarray(status)
+        outputs = [np.asarray(v) for v in outputs]
+    else:
+        args = [torch.tensor(t, device="cuda") for t in (a, b, inc, w)]
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run(*args)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            status, outputs = run(*args)
+        graph.replay()
+        status = status.cpu().numpy()
+        outputs = [v.cpu().numpy() for v in outputs]
+    np.testing.assert_array_equal(status, [1, 0, 0, -1, 0])
+    for value in outputs:
+        assert np.isnan(value[3]).all()
+    for i in (0, 1, 2, 4):
+        s, g = b[i], w[i]
+        xs, di = [], []
+        da = np.zeros_like(a[i])
+        for load in inc[i]:
+            x = np.linalg.solve(a[i], s)
+            xs.append(x)
+            s = x + load
+        for x in reversed(xs):
+            di.append(g)
+            g = np.linalg.solve(a[i].T, g)
+            da -= g @ x.T
+        for value, ref in zip(outputs, (s, da, g, di[::-1]), strict=True):
+            np.testing.assert_allclose(value[i], ref, atol=2e-12, rtol=2e-12)
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+def test_resident_dense_reuse(framework):
+    require_gpu(framework)
+    prepare, rollout = gb.resident_dense(framework)
+
+    def put(t):
+        return jax.device_put(t, gpu_device()) if framework == "jax" else torch.tensor(t, device="cuda")
+
+    a = put(np.eye(32, dtype="f4")[None])
+    f = prepare(a)
+    if framework == "torch":
+        a.zero_()
+    b = put(np.ones((1, 32, 2), dtype="f4"))
+    for count in (1, 256):
+        inc = put(np.zeros((1, count, 32, 2), dtype="f4"))
+        values = rollout(f, b, inc, b)
+        for t, ref in zip(values, (1, -2 * count, 1, 1), strict=True):
+            val = np.asarray(t) if framework == "jax" else t.cpu().numpy()
+            assert val.dtype == np.float64
+            np.testing.assert_array_equal(val, ref)
+    with pytest.raises(ValueError, match="increments"):
+        rollout(f, b, inc[:, :0], b)
+    with pytest.raises(ValueError, match="matching"):
+        rollout(f, b, inc, b[:, :1])
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+def test_resident_dense_diagnostics(framework):
+    require_gpu(framework)
+    prepare, rollout = gb.resident_dense(framework, diagnostics=True)
+
+    def check(a, b, inc, w):
+        return rollout(prepare(a), b, inc, w)
+
+    def run(*arrays):
+        if framework == "jax":
+            args = [jax.device_put(x, gpu_device()) for x in arrays]
+            compiled = jax.jit(check)
+            compiled(*args)
+            with jax.transfer_guard("disallow"):
+                out, info = compiled(*args)
+            return jax.tree.map(np.asarray, (out, info))
+        args = [torch.tensor(x, device="cuda") for x in arrays]
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            check(*args)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out, info = check(*args)
+            graph.replay()
+            return jax.tree.map(lambda x: x.cpu().numpy(), (out, info))
+
+    a = np.tile(np.eye(32), (8, 1, 1))
+    a[0, :2, :2] = [[3, 3], [1, 1]]
+    a[1, :2, :2] = [[7, 7], [5, 5]]
+    a[2, 0, 1] = 0.25
+    a[3, 0, 0] = 2.0**-30
+    b = np.zeros((8, 32, 2))
+    b[:, :, 0] = 1
+    w = b.copy()
+    inc = np.zeros((8, 5, 32, 2))
+    # Exact integer states [H, 0, 1, 0, -H] give a matrix gradient of -1.
+    h = 2**54
+    b[4, :, 0] = h
+    inc[4, :, :, 0] = np.array([-h, 1, -1, -h, h])[:, None]
+    inc[5, :2, :, 0] = np.array([h, -h])[:, None]
+    for i, value in enumerate((1e100, 1e200), 6):
+        b[i] = value
+        w[i] = [value, -value]
+    (s, da, db, di), info = run(a, b, inc, w)
+    np.testing.assert_array_equal(info.status, [-1, -1, 0, 0, 1, 1, 1, 1])
+    np.testing.assert_array_equal(info.finite, [False, False] + [True] * 6)
+    for value in (s, da, db, di):
+        assert np.isnan(value[:2]).all()
+    np.testing.assert_array_equal(da[4], -1)
+    np.testing.assert_array_equal(s[4], 0)
+    np.testing.assert_array_equal(s[5, :, 0], 1)
+    np.testing.assert_array_equal(da[6:], 0)
+    np.testing.assert_array_equal(di[2:, -1], w[2:])
+    assert info.primal[2:5].max() < 2e-12
+    assert info.adjoint[2:].max() < 2e-12
+
+    a = np.array([0.5, 2.0, 1.0])[:, None, None] * np.eye(32)
+    _, info = run(a, b[:3], np.zeros((3, 1100, 32, 2)), w[:3])
+    np.testing.assert_array_equal(info.finite, [False, True, True])
+    np.testing.assert_array_equal(info.underflow, [False, True, False])
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+def test_resident_dense_large_batch(framework):
+    require_gpu(framework)
+    prepare, rollout = gb.resident_dense(framework)
+    a = np.tile(np.eye(64), (512, 1, 1))
+    a[0, 0, 0] = 0
+    a[1, 0, 1] = 0.5
+    a[2, :2, :2] = [[1.5, -0.5], [-0.5, 1.5]]
+    b = np.ones((512, 64, 2))
+    inc = np.zeros((512, 64, 64, 2))
+    inc[:, -1] = 2
+    if framework == "jax":
+        m, s, d = [jax.device_put(t, gpu_device()) for t in (a, b, inc)]
+        outputs = jax.jit(rollout)(prepare(m), s, d, s)
+        final, da, db, di = map(np.asarray, outputs)
+    else:
+        m, s, d = [torch.tensor(t, device="cuda") for t in (a, b, inc)]
+        outputs = rollout(prepare(m), s, d, s)
+        final, da, db, di = [x.cpu().numpy() for x in outputs]
+    for value in (final, da, db, di):
+        assert np.isnan(value[0]).all()
+    np.testing.assert_array_equal(final[1, 0], 3 - 64 * 0.5)
+    np.testing.assert_array_equal(db[1, 1], 1 - 64 * 0.5)
+    for value, ref in zip((final, da, db, di), (3, -128, 1, 1), strict=True):
+        np.testing.assert_allclose(value[2:], ref, rtol=2e-12, atol=2e-12)
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+@pytest.mark.parametrize("n", [32, 64, 128])
+def test_resident_pivot_permutation(framework, n):
+    require_gpu(framework)
+    prepare, rollout = gb.resident_dense(framework, diagnostics=True)
+    # The two equal pivots straddle a warp boundary for orders above 32.
+    # A cyclic permutation makes the gather and scatter orders distinct.
+    p = np.roll(np.eye(n), 1, axis=0)
+    block = np.eye(n)
+    block[np.ix_([0, n-2], [0, n-2])] = [[1, 1], [1, -1]]
+    a = (p @ block)[None]
+    block[[0, n-2]] *= 0.5
+    inverse = block @ p.T
+    rng = np.random.default_rng(n)
+    b, w = rng.integers(-4, 5, (2, 1, n, 2)).astype(np.float64)
+    loads = rng.integers(-3, 4, (1, 11, n, 2)).astype(np.float64)
+    state, grad = b, w
+    xs, di = [], []
+    da = np.zeros_like(a)
+    for load in loads[0]:
+        xs.append(inverse @ state)
+        state = xs[-1] + load
+    for x in reversed(xs):
+        di.append(grad)
+        grad = inverse.T @ grad
+        da -= grad @ x.swapaxes(1, 2)
+
+    if framework == "jax":
+        args = [jax.device_put(t, gpu_device()) for t in (a, b, loads, w)]
+        out, info = jax.jit(rollout)(prepare(args[0]), *args[1:])
+        out, info = jax.tree.map(np.asarray, (out, info))
+    else:
+        args = [torch.tensor(t, device="cuda") for t in (a, b, loads, w)]
+        out, info = rollout(prepare(args[0]), *args[1:])
+        out, info = jax.tree.map(lambda x: x.cpu().numpy(), (out, info))
+    np.testing.assert_array_equal(info.status, 0)
+    np.testing.assert_array_equal(info.primal, 0)
+    np.testing.assert_array_equal(info.adjoint, 0)
+    for value, ref in zip(out, (state, da, grad, np.stack(di[::-1], 1)), strict=True):
+        np.testing.assert_array_equal(value, ref)
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+def test_resident_tiled_contraction(framework):
+    require_gpu(framework)
+    prepare, rollout = gb.resident_dense(framework)
+    a = np.tile(np.eye(32), (3, 1, 1))
+    b = np.zeros((3, 32, 2))
+    w = np.zeros_like(b)
+    w[:, :, 0] = 1
+    inc = np.zeros((3, 129, 32, 2))
+    # Recover the small correction after cancellation across slices.
+    h = 2.0**54
+    b[0, :, 0] = h
+    inc[0, [0, 1, 2, 63, 64], :, 0] = np.array([-h, 1, -1, -h, h])[:, None]
+    # The second slice sums to 2**1024. The full sum fits in FP64.
+    big = 2.0**1023
+    b[1, :, 0] = -big
+    inc[1, [0, 31, 33], :, 0] = np.array([big, big, -big])[:, None]
+    # Include the trailing step when the history does not divide evenly.
+    inc[2, -2, :, 0] = 3
+    if framework == "jax":
+        m, s, d, g = [jax.device_put(t, gpu_device()) for t in (a, b, inc, w)]
+        da = np.asarray(jax.jit(rollout)(prepare(m), s, d, g)[1])
+    else:
+        m, s, d, g = [torch.tensor(t, device="cuda") for t in (a, b, inc, w)]
+        da = rollout(prepare(m), s, d, g)[1].cpu().numpy()
+    for matrix, expected in zip(da, (-1, -big, -3), strict=True):
+        np.testing.assert_array_equal(matrix, expected)

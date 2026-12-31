@@ -26,6 +26,8 @@ __all__ = [
     "DiffFunction",
     "solver_vjp",
     "factorized_vjp",
+    "plan_dense",
+    "resident_dense",
     "Spec",
     "MaxOrderError",
     "HostCopyWarning",
@@ -47,6 +49,20 @@ __all__ = [
     "GradcheckReport",
     "CompareReport",
 ]
+
+
+def resident_dense(framework, *, diagnostics=False):
+    """Build GPU-resident dense trajectories. See :func:`gradbridge.solvers.resident_dense`."""
+    from .solvers import resident_dense as _f
+
+    return _f(framework, diagnostics=diagnostics)
+
+
+def plan_dense(a, framework, **kwargs):
+    """Choose precision and reusable factors. See :func:`gradbridge.solvers.plan_dense`."""
+    from .solvers import plan_dense as _f
+
+    return _f(a, framework, **kwargs)
 
 
 def factorized_vjp(problem, framework):

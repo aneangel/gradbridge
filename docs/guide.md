@@ -256,6 +256,194 @@ Set `NVCC` to override the CUDA compiler and `CUDA_HOME` for PyTorch headers.
 The two bindings share the CUDA implementation. Each operates on arrays
 already in its own framework. No framework transfer is included in the solve.
 
+### Keep a dense trajectory on the GPU
+
+Use `gb.resident_dense("torch")` or `gb.resident_dense("jax")` for a
+batch of independent, fixed real systems of order 32, 64 or 128. This
+interface computes the final state and its first-order pullback for a
+given terminal cotangent W. At step t it solves A X[t] = S[t], then
+sets S[t+1] = X[t] + increments[t]. The initial state is B. Increments
+can vary at every step and are independent inputs.
+
+```python
+import torch
+import gradbridge as gb
+
+prepare, rollout = gb.resident_dense("torch")
+a = torch.eye(64, device="cuda", dtype=torch.float64).repeat(128, 1, 1)
+b = torch.randn(128, 64, 2, device="cuda", dtype=a.dtype)
+inc = 0.002 * torch.randn(128, 64, 64, 2, device="cuda", dtype=a.dtype)
+w = torch.randn_like(b)
+snapshot = prepare(a)
+final, da, db, dinc = rollout(snapshot, b, inc, w)
+```
+
+Inputs can be FP32 or FP64. The GPU computes in FP64 and returns FP64
+arrays, so no host decision is needed to allocate the results. Create
+the factory once before compilation or capture. With JAX, enable
+`jax_enable_x64` before constructing inputs. Compile preparation and
+execution together if A changes between trajectories.
+
+```python
+import jax
+import gradbridge as gb
+
+jax.config.update("jax_enable_x64", True)
+prepare, rollout = gb.resident_dense("jax")
+
+@jax.jit
+def complete(a, b, inc, w):
+    snapshot = prepare(a)
+    return snapshot.status, rollout(snapshot, b, inc, w)
+```
+
+| Array | Shape |
+|---|---|
+| A and dA | (batch, n, n) |
+| B, W, final and dB | (batch, n, 2) |
+| Increments and dIncrements | (batch, steps, n, 2) |
+| Snapshot status and bound | (batch,) |
+
+Preparation checks each matrix independently on the current CUDA stream.
+Status 1 selects symmetric elimination for positive, strictly diagonally
+dominant matrices with a condition bound at most 32. Status 0 uses
+pivoted LU, including nonsymmetric and poorly conditioned systems.
+A warp selects each pivot, choosing the lowest row index on ties. The
+snapshot stores the final row permutation so subsequent steps can use
+it directly. Treat the factor data as opaque and rebuild snapshots after
+upgrading Gradbridge.
+Status −1 signals a nonfinite factor or a pivot whose magnitude is at
+most FP64 epsilon times the original column maximum. This conservative
+test can reject a nearly singular but invertible system. That system produces NaNs. The bound is −1 when the structural
+test fails. Status 0 does not certify numerical accuracy. Near-singular
+systems may still amplify input error. Check the device status when
+consuming the results or mask failed systems on the GPU.
+
+For per-system checks, enable diagnostics before preparing the matrix.
+The checked snapshot retains the original coefficients on the device.
+This costs one additional matrix on Torch and two history products per
+rollout. Both frameworks return the diagnostics as device arrays.
+
+```python
+prepare, rollout = gb.resident_dense("torch", diagnostics=True)
+outputs, info = rollout(prepare(a), b, inc, w)
+ok = (info.status >= 0) & info.finite & ~info.underflow
+ok = ok & (info.primal <= 2e-12) & (info.adjoint <= 2e-12)
+masked = torch.where(ok[:, None, None], outputs[0], float("nan"))
+```
+
+The two residuals are the largest infinity-norm solve residual divided
+by the corresponding RHS infinity norm across steps and columns. A zero
+RHS uses absolute error. The primal check reconstructs the RHS from the
+rounded history, so severe cancellation can raise a warning even when
+compensation recovers a more accurate state. Choose tolerances for your
+problem. Small residuals alone cannot guarantee small forward errors.
+The finite flag covers all four outputs and both residuals. Underflow
+flags a nonzero RHS whose entire solution column falls below the FP64
+normal range. Individual components and gradient products can still
+underflow. Even a perfectly conditioned matrix can cause growth beyond
+FP64 range. Rescale your variables or shorten the horizon in that case.
+
+The fast diagonal path carries addition roundoff across steps. Matrix
+gradients use compensated summation. With at least 128 steps and at most
+32 systems, four warps split each output tile across time and combine
+the high and low parts in a fixed order. The kernel retries an overflowing
+tile element in chronological order. Both paths rescale opposing products when
+they overflow before cancellation. Finite precision still limits the
+accuracy of arbitrarily ill-conditioned sums.
+
+The two recurrences can run together because A is fixed and W is given.
+Each step advances the state from the start and solves Aᵀ V = G from
+the end. The matrix gradient is the sum of −V[t] X[t]ᵀ over matching
+times. A separate kernel reduces the histories without storing a full
+matrix gradient per step. Storage grows as O(batch × (n² + steps × n)).
+The pullback is explicit. For a loss whose W depends on the final state,
+first compute that state, form W on device and call the pullback with
+the same snapshot. This recurrence does not cover state-dependent loads
+or changes to A within a trajectory.
+
+Reuse the snapshot across calls as long as A is unchanged. Keep tensors
+on the device between calls. Reading status as a Python scalar, printing
+CUDA values or converting to NumPy introduces a synchronization point.
+For repeated PyTorch work at fixed shapes, warm up on a side stream and
+capture the whole calculation in a CUDA graph. Keep graph inputs and
+prepared factors alive, copy new device data into the same buffers, and
+consume outputs before the next replay overwrites them. See
+[the benchmark](../benchmarks/bench_resident.py) for both graph replay
+and JAX compilation. The eager `plan_dense` API below still synchronizes
+for host-visible strategy metadata and data-dependent output dtype.
+
+### Choose precision and a dense solver
+
+Use `gb.plan_dense` for a fixed real batch of shape (batch, n, n). The
+planner inspects A once, outside compilation. Pass the snapshot explicitly
+to the compiled function. Rebuild it whenever A changes.
+
+```python
+import torch
+import gradbridge as gb
+
+torch.set_float32_matmul_precision("highest")
+a = torch.eye(64, device="cuda").repeat(128, 1, 1)
+plan = gb.plan_dense(a, "torch", horizon=256)
+step = torch.compile(plan.apply, fullgraph=True, dynamic=False)
+b = torch.randn(128, 64, 2, device="cuda", dtype=plan.dtype)
+w = torch.randn_like(b)
+x, da, db = step(plan.factors, b, w)
+print(plan.strategy, plan.condition_bound, plan.dtype)
+```
+
+For JAX, enable `jax_enable_x64` before creating arrays, use
+`gb.plan_dense(a, "jax")` and compile with `jax.jit(plan.apply)`.
+B and W must share shape (batch, n, 2) and use FP32 or the plan dtype.
+All three results use the plan dtype. The call computes the explicit
+first-order pullback for W. It returns the full matrix gradient even at
+a symmetric A. If A is parameterized by shared entries, apply that
+parameterization's pullback separately.
+
+The default `horizon=1` models a local derivative. For a terminal loss,
+pass the intended number of solves and use the selected dtype throughout
+the trajectory, including loads and gradient accumulation. Use a lower
+`max_condition` for stricter promotion. The default is 32. The planner
+uses FP64 when the estimated condition number times the horizon exceeds
+that limit, when A is already FP64, or for orders above 128. JAX raises
+if FP64 is required but disabled. This heuristic cannot guarantee a
+particular error, especially near cancellation or unstable trajectories.
+
+The fast inspection path checks exact symmetry and positive diagonal
+dominance on the GPU, then transfers a scalar Gershgorin bound. Otherwise
+planning copies coefficients to the host for FP64 inspection with
+eigenvalues or singular values. Decisions apply to the entire batch.
+Pass the original coefficients before rounding. FP16 and BF16 storage
+can destroy positive definiteness, and promotion only solves the
+problem represented by the supplied coefficients.
+
+For exact symmetry, both RHS groups can share a solve when W is known
+up front. General matrices need a transpose solve for the adjoint. The
+gradient is always computed as −V Xᵀ, where V solves Aᵀ V = W.
+
+The automatic choices were measured on one RTX 5090. For orders 32, 64
+and 128, the CUDA planner can inspect the matrix while computing the
+inverse with symmetric elimination in FP64. This path requires exact
+symmetry, positive strict diagonal dominance, a condition bound of at
+most 32 and FP64 support. The plan reports `strategy == "sweep"` when
+every matrix qualifies. For PyTorch a single kernel multiplies by the
+inverse and forms the matrix gradient. In JAX, XLA compiles the batched
+multiply and explicit rank-two update. Both use FP64 for the multiply,
+then round the solutions to the plan dtype before forming dA.
+
+If any matrix fails inspection, the planner discards the trial inverse.
+It can still use a native FP64 inverse for a well-conditioned positive
+definite batch of orders 32–128 in JAX or 33–128 in Torch after the full
+condition check. Other paths include small fused Cholesky, pivoted LU,
+and native library calls. For general matrices with known structure,
+choosing a solver explicitly can save the inspection cost.
+
+Use `strategy="native"` to avoid custom solver compilation or
+`strategy="fused"` to request the original CUDA solve for orders up to 128.
+Setup synchronizes with the device. Measure it when
+the matrix changes frequently.
+
 ### Reuse fixed systems across simulation steps
 
 For a fixed coefficient matrix, call `prepare` once and pass its returned
