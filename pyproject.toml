@@ -49,4 +49,5 @@ gradbridge = ["_tf_op.cc", "_jax_op.cc", "_solvers.cu", "_solver_ffi.cc", "_solv
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning"]
