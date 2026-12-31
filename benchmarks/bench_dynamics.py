@@ -24,6 +24,7 @@ CASES = {
     "chain": (1024, 16),
 }
 DT = 0.002
+DENSE_CONTROLS = ("combined", "chol", "map", "chol_map", "outer", "chol_outer")
 
 
 def data(case, seed):
@@ -48,6 +49,42 @@ def data(case, seed):
         a = 1.05 * np.eye(n) + 0.075 * (r @ r.swapaxes(-1, -2)) / n
         shape = (m, n, 2)
     return a, *rng.normal(size=(3, *shape))
+
+
+def symmetric_dense(pt, mode):
+    xp = torch if pt else jnp
+
+    def prepare(a):
+        if mode in ("map", "outer", "chol_map", "chol_outer"):
+            matrix = a.double() if pt else a.astype(xp.float64)
+            if mode in ("chol_map", "chol_outer"):
+                factor = xp.linalg.cholesky(matrix)
+                n = matrix.shape[-1]
+                if pt:
+                    eye = torch.eye(n, device=a.device, dtype=matrix.dtype).expand_as(matrix)
+                    return torch.cholesky_solve(eye, factor)
+                eye = jnp.broadcast_to(jnp.eye(n, dtype=matrix.dtype), matrix.shape)
+                return jl.cho_solve((factor, True), eye)
+            return xp.linalg.inv(matrix)
+        if mode == "chol":
+            return xp.linalg.cholesky(a)
+        return torch.linalg.lu_factor(a) if pt else jl.lu_factor(a)
+
+    def apply(f, b, w):
+        pair = xp.concatenate((b, w), -1)
+        if mode in ("map", "chol_map", "outer", "chol_outer"):
+            y = (f @ pair.double()).to(b.dtype) if pt else (f @ pair.astype(xp.float64)).astype(b.dtype)
+        elif mode == "chol":
+            y = torch.cholesky_solve(pair, f) if pt else jl.cho_solve((f, True), pair)
+        else:
+            y = torch.linalg.lu_solve(*f, pair) if pt else jl.lu_solve(f, pair)
+        x, v = y[..., :2], y[..., 2:]
+        if mode in ("outer", "chol_outer"):
+            da = -v[..., :1] * x[:, None, :, 0] - v[..., 1:] * x[:, None, :, 1]
+            return x, da, v
+        return x, -v @ x.mT, v
+
+    return prepare, apply
 
 
 def dense(pt):
@@ -213,11 +250,24 @@ def method(case, fw, mode, args):
             jax.block_until_ready(t)
 
     setup = []
+    strategy = mode
     if art:
         op = chain(pt) if mode == "native" else gb.solver_vjp(case, fw)
         factors = None
+    elif mode == "auto":
+        for i in range(13):
+            start = time.perf_counter()
+            plan = gb.plan_dense(a, fw)
+            sync(plan.factors)
+            if i:
+                setup.append(1e6 * (time.perf_counter() - start))
+        factors, op = plan.factors, plan.apply
+        strategy = plan.strategy
+        print(plan.strategy, plan.condition_bound, flush=True)
     else:
-        if mode == "gb":
+        if mode in DENSE_CONTROLS:
+            prep, op = symmetric_dense(pt, mode)
+        elif mode == "gb":
             prep, op = gb.factorized_vjp("dense" if case.startswith("dense") else case, fw)
         else:
             prep, op = dense(pt) if case.startswith("dense") else bands(pt, mode == "direct")
@@ -237,16 +287,19 @@ def method(case, fw, mode, args):
     run = compile_fn(step)
     initial = a if art else b
 
-    def rollout(count, check=None):
+    def rollout(count, check=None, rebuild=False):
         state = initial
+        current = factors
+        if rebuild:
+            current = gb.plan_dense(a, fw).factors if mode == "auto" else prepare(a)
         for i in range(count):
-            out = run(factors, state, b, w, load)
+            out = run(current, state, b, w, load)
             sync(out)
             state = out[0]
             if check is not None:
                 check(i, out)
 
-    return rollout, setup
+    return rollout, setup, strategy
 
 
 def bench(case, dtype, seed, steps, rounds, direct):
@@ -261,21 +314,25 @@ def bench(case, dtype, seed, steps, rounds, direct):
         state = advance(np, state, x, load, art)
         refs.append((state, x, g, v))
     methods = {}
+    strategies = {}
     setup = {}
     errors = {}
     for fw, args in (("jax", js), ("torch", ts)):
-        for mode in (
-            ("native", "gb", "direct")
-            if direct and case == "tridiagonal" and fw == "jax"
-            else ("native", "gb")
-        ):
+        modes = ["native", "gb"]
+        if case.startswith("dense"):
+            assert np.array_equal(a, a.swapaxes(-1, -2))
+            np.linalg.cholesky(a)
+            modes = [*DENSE_CONTROLS, "auto"]
+        if direct and case == "tridiagonal" and fw == "jax":
+            modes.append("direct")
+        for mode in modes:
             name = fw + "_" + mode
             print(case, dtype, name, flush=True)
-            run, setup[name] = method(case, fw, mode, args)
+            run, setup[name], strategies[name] = method(case, fw, mode, args)
             methods[name] = run
             metrics = {}
 
-            def check(i, out):
+            def check(i, out, metrics=metrics, name=name):
                 for k, (value, ref) in enumerate(zip(out, refs[i], strict=True)):
                     if isinstance(value, torch.Tensor):
                         assert value.is_cuda and value.dtype == dtype
@@ -295,18 +352,66 @@ def bench(case, dtype, seed, steps, rounds, direct):
                         assert err < (2e-12 if dtype == torch.float64 else 5e-6), (name, i, key, err)
 
             run(steps, check)
+            if case.startswith("dense"):
+                run(steps, check, rebuild=True)
             errors[name] = metrics
     samples = {k: [] for k in methods}
+    totals = {k: [] for k in methods} if case.startswith("dense") else {}
     for i in range(rounds):
         keys = list(methods)
         if (i // len(keys)) % 2:
             keys.reverse()
         j = i % len(keys)
+        order = (True, False) if i % 2 else (False, True)
         for key in keys[j:] + keys[:j]:
-            start = time.perf_counter()
-            methods[key](steps)
-            samples[key].append(1e6 * (time.perf_counter() - start) / steps)
+            for rebuild in order if totals else (False,):
+                start = time.perf_counter()
+                methods[key](steps, rebuild=rebuild)
+                elapsed = 1e6 * (time.perf_counter() - start)
+                if rebuild:
+                    totals[key].append(elapsed)
+                else:
+                    samples[key].append(elapsed / steps)
+    comparisons = {}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(rounds, size=(4000, rounds))
+    for fw in ("jax", "torch"):
+        target = fw + ("_auto" if case.startswith("dense") else "_gb")
+        for key, values in samples.items():
+            if not key.startswith(fw) or key == target:
+                continue
+            a, b = np.asarray(values), np.asarray(samples[target])
+            ratios = np.median(a[idx], 1) / np.median(b[idx], 1)
+            comparisons[key] = dict(
+                target=target,
+                speedup=np.median(a) / np.median(b),
+                interval=np.quantile(ratios, [0.025, 0.975]).tolist(),
+            )
+        if case.startswith("dense"):
+            candidates = [fw + "_" + mode for mode in DENSE_CONTROLS]
+            native = [np.asarray(samples[key]) for key in candidates]
+            b = np.asarray(samples[target])
+            ratios = np.minimum.reduce([np.median(a[idx], 1) for a in native]) / np.median(b[idx], 1)
+            best = min(candidates, key=lambda key: statistics.median(samples[key]))
+
+            def total(key):
+                return statistics.median(totals[key])
+
+            elapsed = [np.median(np.asarray(totals[k])[idx], 1) for k in candidates]
+            full = np.minimum.reduce(elapsed) / np.median(np.asarray(totals[target])[idx], 1)
+
+            comparisons[fw + "_best"] = dict(
+                target=target,
+                baseline=best,
+                speedup=statistics.median(samples[best]) / np.median(b),
+                interval=np.quantile(ratios, [0.025, 0.975]).tolist(),
+                including_setup=min(map(total, candidates)) / total(target),
+                setup_baseline=min(candidates, key=total),
+                setup_interval=np.quantile(full, [0.025, 0.975]).tolist(),
+            )
     return dict(
+        comparisons=comparisons,
+        strategies=strategies,
         case=case,
         shape=CASES[case],
         dtype=str(dtype),
@@ -314,6 +419,7 @@ def bench(case, dtype, seed, steps, rounds, direct):
         steps=steps,
         errors=errors,
         setup_us=setup,
+        total_us=totals,
         samples_us=samples,
         median_us={k: statistics.median(v) for k, v in samples.items()},
     )
@@ -325,10 +431,12 @@ def main():
     p.add_argument("--direct", action="store_true")
     p.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     p.add_argument("--steps", type=int, default=12)
-    p.add_argument("--rounds", type=int, default=20)
+    p.add_argument("--rounds", type=int, default=40)
     p.add_argument("--seed", type=int, default=53)
     args = p.parse_args()
     torch.set_float32_matmul_precision("highest")
+    # One compiled step per control, with distinct first and recurrent input aliases.
+    torch._dynamo.config.recompile_limit = max(32, torch._dynamo.config.recompile_limit)
     jax.config.update("jax_enable_x64", True)
     jax.config.update("jax_default_matmul_precision", "highest")
     assert jax.default_backend() == "gpu" and torch.cuda.is_available()
@@ -336,6 +444,7 @@ def main():
         torch=torch.__version__,
         jax=jax.__version__,
         gpu=torch.cuda.get_device_name(),
+        dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])),
         revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
     )
     with args.output.open("x") as f:
