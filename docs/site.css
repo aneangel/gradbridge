@@ -108,3 +108,31 @@ footer {padding:25px 0 40px;text-align:center;border-top:1px solid var(--rule)}
   .snippet {background:var(--paper);border-radius:8px}
   pre {clear:both}
 }
+.lead + .lead {margin-top:12px}
+#direction {color:var(--blue);font-size:15px;line-height:1.4;min-height:2.8em}
+.uses {padding-left:1.3em}
+.uses li {margin:10px 0}
+.uses li::marker {color:var(--blue)}
+details {border-top:1px solid var(--rule)}
+summary {padding:12px 0;cursor:pointer;font-weight:600}
+summary::marker {color:var(--blue)}
+details p {padding:0 1em}
+.cart-intro {display:flex;gap:24px;align-items:center}
+.cart-intro svg {width:22%;flex-shrink:0}
+.cart-intro p {margin:0}
+.race {padding:24px 28px;background:var(--paper);border-radius:12px;margin:22px 0}
+.race label {display:inline-block;font-weight:600;margin-right:12px}
+.race select {max-width:100%;color:var(--ink);font:inherit;border:1px solid var(--muted);padding:7px;border-radius:6px;background:white}
+.times div {display:grid;grid-template-columns:1fr auto;gap:4px 10px;margin-bottom:13px;align-items:end;font-size:16px;font-variant-numeric:tabular-nums}
+.times div::after {content:"";grid-column:1/-1;height:9px;border-radius:3px;width:var(--length,0);background:var(--muted)}
+.times div:nth-child(2)::after,.times div:nth-child(3)::after {background:var(--blue)}
+#gain {color:var(--blue);font-weight:600;margin-top:20px}
+@media(max-width:600px){
+  .cart-intro {display:block}
+  .cart-intro svg {display:block;width:118px;margin:0 auto 12px}
+  .race {padding:16px}
+  .race select {margin-top:8px;width:100%}
+  .times div {font-size:14px;line-height:1.35}
+  .actions {gap:4px}
+  #step {font-size:14px;padding:10px}
+}
