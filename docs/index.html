@@ -3,88 +3,77 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Gradbridge · Gradients across Python frameworks</title>
-  <meta name="description" content="Learn how gradients pass between PyTorch, JAX, Warp, TensorFlow and NumPy. Fit a spring, run the Python example and compare CartPole benchmarks.">
-  <link rel="stylesheet" href="site.css">
-  <script defer src="site.js"></script>
+  <title>Gradbridge · Cross-framework differentiation in Python</title>
+  <meta name="description" content="Call a JAX function from PyTorch and backpropagate through it. Fit a spring, run the Python example and compare measured GPU timings.">
+  <link rel="stylesheet" href="site.css?v=2">
+  <script defer src="site.js?v=2"></script>
 </head>
 <body>
 <header>
   <h1>Gradbridge</h1>
-  <p class="subtitle">Use a simulation in one Python framework to train a model in another.</p>
-  <a class="author" href="https://github.com/aneangel">Anthony Angeles</a>
-  <nav aria-label="Project links">
-    <a href="#example"><svg viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18"/></svg>Quick start</a>
-    <a href="https://github.com/aneangel/gradbridge"><svg viewBox="0 0 24 24"><path d="M8 21v-3c-4 1-4-2-6-3m14 6v-4a4 4 0 0 0-1-3c4-.5 6-2 6-6a5 5 0 0 0-1.6-3.6A8 8 0 0 0 19 1l-4 2a16 16 0 0 0-6 0L5 1a8 8 0 0 0-.4 3.4A5 5 0 0 0 3 8c0 4 2 5.5 6 6a4 4 0 0 0-1 3v4"/></svg>GitHub</a>
-    <a href="https://pypi.org/project/gradbridge/"><svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5v10l-10 5-10-5zM2 7l10 5 10-5M12 12v10M7 4.5l10 5"/></svg>PyPI</a>
-    <a href="#results"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V8"/></svg>Results</a>
+  <nav aria-label="Project">
+    <a href="#example">Python example</a>
+    <a href="#results">Benchmarks</a>
+    <a href="https://github.com/aneangel/gradbridge/blob/main/docs/guide.md">Guide</a>
+    <a href="https://github.com/aneangel/gradbridge">GitHub</a>
+    <a href="https://pypi.org/project/gradbridge/">PyPI</a>
   </nav>
 </header>
 <main>
-  <p class="lead">Imagine watching a spring bounce. Can you figure out how stiff it is just from the motion?
-    One program can predict how it bounces. Another can learn from the difference between that prediction
-    and what you saw.</p>
-  <p class="lead"><strong>Gradbridge connects those programs.</strong> It passes a prediction forward and
-    sends a <strong>gradient</strong> back. The gradient tells you how much the error would change
-    if you nudged the stiffness up a little. Try it below.</p>
-  <figure aria-labelledby="demo-title">
-    <div class="experiment">
-      <div class="plot">
-        <div class="legend"><span>JAX prediction</span><span>Target motion</span></div>
-        <svg id="wave" viewBox="0 0 510 240" role="img" aria-label="Position of a mass over three seconds at the selected and target spring stiffness">
-          <g class="grid">
-            <path d="M35 20H489M35 67H489M35 161H489M35 208H489M35 20V208M186 20V208M337 20V208M488 20V208"/>
-            <path class="axis" d="M35 114H489"/>
-          </g>
-          <g class="ticks">
-            <text x="14" y="25">1</text><text x="14" y="119">0</text><text x="6" y="213">−1</text>
-            <text x="31" y="232">0</text><text x="175" y="232">1 s</text><text x="326" y="232">2 s</text><text x="472" y="232">3 s</text>
-          </g>
-          <path id="prediction" class="curve"/>
-          <path id="target" class="curve"/>
-        </svg>
+  <p class="lead">Call a function in one Python framework and compute its gradients in another.</p>
+  <p class="support">Works with PyTorch, JAX, TensorFlow, NVIDIA Warp and NumPy.
+    <a href="https://github.com/aneangel/gradbridge/blob/main/docs/guide.md#what-works">Check compatibility</a></p>
+
+  <section id="spring" aria-labelledby="demo-title">
+    <h2 id="demo-title">Estimating spring stiffness</h2>
+    <p>JAX predicts how a spring moves. PyTorch compares the prediction with a target and gets the gradient
+      through Gradbridge. The gradient tells PyTorch which way to adjust the stiffness <i>k</i>.</p>
+    <figure>
+      <div class="experiment">
+        <div class="plot">
+          <div class="legend"><span>Predicted position</span><span>Target position</span></div>
+          <svg id="wave" viewBox="0 0 510 240" role="img" aria-label="Position of a mass over three seconds at the selected and target spring stiffness">
+            <g class="grid">
+              <path d="M35 20H489M35 67H489M35 161H489M35 208H489M35 20V208M186 20V208M337 20V208M488 20V208"/>
+              <path class="axis" d="M35 114H489"/>
+            </g>
+            <g class="ticks">
+              <text x="14" y="25">1</text><text x="14" y="119">0</text><text x="6" y="213">−1</text>
+              <text x="31" y="232">0</text><text x="175" y="232">1 s</text><text x="326" y="232">2 s</text><text x="472" y="232">3 s</text>
+            </g>
+            <path id="prediction" class="curve"/>
+            <path id="target" class="curve"/>
+          </svg>
+        </div>
+        <div class="controls">
+          <label for="stiffness">Stiffness <output id="k" for="stiffness">2.00</output></label>
+          <input type="range" id="stiffness" min="1" max="8" step="0.0001" value="2">
+          <dl>
+            <div><dt>Mean squared error</dt><dd id="loss">—</dd></div>
+            <div><dt>Gradient <i>dL/dk</i></dt><dd id="grad">—</dd></div>
+            <div><dt>Next stiffness</dt><dd id="next">—</dd></div>
+          </dl>
+          <div class="actions"><button id="step">Take one step</button><button id="reset">Reset</button></div>
+          <span role="status" id="notice"></span>
+        </div>
       </div>
-      <div class="controls">
-        <h2 id="demo-title">Fit a spring</h2>
-        <label for="stiffness"><span>Stiffness <i>k</i></span> <output id="k" for="stiffness">2.00</output></label>
-        <input type="range" id="stiffness" min="1" max="8" step="0.0001" value="2">
-        <dl>
-          <div><dt>Mean squared error</dt><dd id="loss">—</dd></div>
-          <div><dt>Gradient <i>dL/dk</i></dt><dd id="grad">—</dd></div>
-        </dl>
-        <p id="direction"></p>
-        <div class="actions"><button id="step">Take a gradient step</button><button id="reset">Reset</button></div>
-        <span role="status" id="notice"></span>
-      </div>
-    </div>
-    <figcaption>Drag the slider or take a gradient step to fit the blue curve to the dashed one.
-      The target is a simulated spring with <i>k</i> = 4. This browser demo uses the analytic derivative.
-      The Python example below computes it through Gradbridge.</figcaption>
-    <noscript>Enable JavaScript to try the interactive fit. The Python example works independently.</noscript>
-  </figure>
-  <section id="uses">
-    <h2>What can you do with Gradbridge?</h2>
-    <p>Gradbridge is a Python library. You can build a model in PyTorch, run a simulation in JAX
-      or NVIDIA Warp, and train the model using the simulator’s gradients. It also works with TensorFlow
-      and NumPy.</p>
-    <ul class="uses">
-      <li><strong>Learn a physical property.</strong> Match a spring’s motion to measurements by adjusting
-        its stiffness, as in the demo above.</li>
-      <li><strong>Improve a robot’s movements.</strong> Simulate a sequence of motor commands.
-        Find which commands would bring a gripper closer to its target.</li>
-      <li><strong>Optimize a design.</strong> With a simulator that supplies gradients, estimate
-        how changing the thickness of a beam would affect its bending.</li>
-    </ul>
-    <p>For functions that already support differentiation, Gradbridge can reuse their existing
-      rules. For NumPy, supply a derivative or let Gradbridge estimate it by making small changes
-      to the inputs. That estimate takes extra evaluations and can lose precision.</p>
+      <figcaption>Move the slider or take a step toward the target (<i>k</i> = 4).
+        The plot uses the analytical derivative in JavaScript. The Python example runs the same fit through Gradbridge.</figcaption>
+    </figure>
   </section>
-  <section id="example">
-    <h2>Try it in Python</h2>
-    <p>Install the two frameworks you need. This example runs on a CPU.</p>
+
+  <section id="example" class="split">
+    <div>
+      <h2>Python example</h2>
+      <p>The highlighted line wraps the JAX function so that PyTorch can call it.
+        When <code>loss.backward()</code> runs, the derivative reaches <code>k.grad</code>.</p>
+      <p>Each step subtracts twice the gradient from <i>k</i>. Starting at 2, the fit reaches 4.00
+        within 12 steps.</p>
+      <p class="note">Runs on CPU with Python 3.10 or later.</p>
+      <a href="https://github.com/aneangel/gradbridge/blob/main/examples/spring_identification.py">Spring example with NVIDIA Warp</a>
+    </div>
+    <div>
     <pre><code id="install">pip install "gradbridge[torch,jax]"</code></pre>
-    <p>The mass starts at rest, one unit from equilibrium. JAX predicts its position over time.
-      PyTorch compares that prediction with the measurements and updates the stiffness.</p>
     <pre><code id="python"><b>import</b> gradbridge <b>as</b> gb
 <b>import</b> jax.numpy <b>as</b> jnp
 <b>import</b> torch
@@ -106,70 +95,21 @@ optimizer = torch.optim.SGD([k], lr=2.0)
     optimizer.step()
 
 print(round(k.item(), 2))  <span># 4.0</span></code></pre>
-    <p>Use <code>from_jax</code> to wrap the function and <code>to_torch</code> to call it.
-      Each time PyTorch calls <code>backward()</code>, Gradbridge asks JAX how the prediction
-      changes with stiffness. PyTorch uses that answer to reduce the error.</p>
-    <p><a href="https://github.com/aneangel/gradbridge/blob/main/docs/guide.md">Read the framework guide</a>
-      or <a href="https://github.com/aneangel/gradbridge/blob/main/examples/spring_identification.py">fit a simulated spring with Warp</a>.</p>
-  </section>
-  <section id="speed">
-    <h2>Where does the time go?</h2>
-    <p>A simulation may repeat the same calculations thousands of times. Gradbridge can save work
-      at several points. Expand a topic to see how.</p>
-    <details>
-      <summary>Share data between frameworks</summary>
-      <p>Compatible frameworks can read the same GPU memory through DLPack. Keeping the simulation
-        and its gradients on the GPU avoids round trips to the CPU. NumPy still runs on the CPU.</p>
-    </details>
-    <details>
-      <summary>Compile and replay repeated work</summary>
-      <p>JAX and PyTorch can compile supported calculations with <code>native=True</code>.
-        For a fixed sequence of Warp steps, a CUDA graph lets the CPU submit the whole sequence
-        in one call. When you know the output weights in advance, that call can include the
-        backward pass too.</p>
-    </details>
-    <details>
-      <summary>Reuse the hard part of a calculation</summary>
-      <p>If a simulation solves many equations with the same matrix, Gradbridge can split the
-        matrix into simpler pieces once and reuse them. For supported solves, implicit
-        differentiation computes gradients from the equation the solution satisfies, saving
-        the work of retracing every solver iteration.</p>
-    </details>
-    <details>
-      <summary>Keep small rounding errors from adding up</summary>
-      <p>Some solvers keep track of digits lost during addition, use higher precision for
-        sensitive calculations, or switch to a safer solve when a matrix is difficult.
-        You can <a href="https://github.com/aneangel/gradbridge/blob/main/docs/validation.md">check
-        gradients</a> against estimates from small input changes.</p>
-    </details>
-    <details>
-      <summary>Combine GPU instructions into one kernel</summary>
-      <p>A kernel is a program that runs on a GPU. A graph can launch thousands of kernels
-        together. Fusion goes further by combining calculations inside a single kernel.
-        The CartPole example below uses a kernel written for that particular physics problem.</p>
-    </details>
-  </section>
-  <section id="results">
-    <h2>How fast is a CartPole simulation?</h2>
-    <div class="cart-intro">
-      <svg viewBox="0 0 174 120" role="img" aria-label="A cart moving along a track with a pole leaning to the right">
-        <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M10 108H164" stroke="#96a5b7" stroke-width="2"/>
-          <path d="M85 75V9" stroke="#96a5b7" stroke-dasharray="4 5"/>
-          <path d="M85 75L116 14" stroke="var(--orange)" stroke-width="6"/>
-          <circle cx="116" cy="14" r="7" fill="var(--orange)"/>
-          <rect x="51" y="75" width="68" height="21" rx="4" fill="var(--blue)"/>
-          <circle cx="85" cy="75" r="5" fill="white" stroke="var(--ink)" stroke-width="3"/>
-          <path d="M9 85H40L33 78M40 85L33 92M130 85H161L154 78M161 85L154 92" stroke="var(--blue)" stroke-width="2.5"/>
-          <circle cx="65" cy="101" r="7" fill="var(--ink)"/><circle cx="105" cy="101" r="7" fill="var(--ink)"/>
-        </g>
-      </svg>
-      <p>Push a cart with a pole balanced on top. How does each push affect the final speed
-        of the cart and the rotation of the pole? We timed the simulation <strong>and</strong>
-        the calculation of those gradients on an NVIDIA RTX 5090.</p>
     </div>
-    <figure class="race" aria-labelledby="workload-label">
-      <label for="workload" id="workload-label">Choose a measured simulation</label>
+  </section>
+
+  <section id="results" class="split">
+    <div>
+      <h2>CartPole timings</h2>
+      <p>We simulated a cart carrying a hinged pole and calculated how each push affected
+        the final cart and pole velocities.</p>
+      <p>Both ways of calling the same code took similar time. The largest saving came from
+        combining the physics and gradient calculations in a single GPU kernel.</p>
+      <a href="https://github.com/aneangel/gradbridge/blob/main/benchmarks/WARP_RESULTS.md#multi-step-cartpole">Setup costs and accuracy checks</a>
+    </div>
+    <div>
+      <div class="choice">
+        <label for="workload">Simulation size</label>
       <select id="workload">
         <option>8 steps × 64 carts</option>
         <option>8 steps × 4,096 carts</option>
@@ -179,57 +119,38 @@ print(round(k.item(), 2))  <span># 4.0</span></code></pre>
         <option selected>64 steps × 4,096 carts</option>
         <option>128 steps × 256 carts</option>
       </select>
-      <p class="note">Median time in milliseconds after warmup. Shorter is faster.</p>
-      <div class="times" aria-live="polite">
-        <div>MuJoCo-Warp directly in JAX <strong>12.804 ms</strong></div>
-        <div>MuJoCo-Warp via Gradbridge <strong>12.721 ms</strong></div>
-        <div>Fused kernel via Gradbridge <strong>0.436 ms</strong></div>
-        <div>Same fused kernel directly in JAX <strong>0.443 ms</strong></div>
-        <p id="gain"></p>
       </div>
-      <figcaption>The speedup comes from combining the physics and gradient calculations.
-        With the same kernel, the two ways of calling it take similar time. These are recorded
-        results for a frictionless cart with no collisions. Setup and compilation are excluded.</figcaption>
-    </figure>
-    <p>At 64 steps and 4,096 carts, fusion reduced 4,736 GPU kernels to one. The largest
-      difference between the fused control gradients and an independent reference was
-      3.48 × 10<sup>−8</sup>. The GPU trace showed no transfers to or from the CPU during replay.</p>
-    <p><a href="https://github.com/aneangel/gradbridge/blob/main/benchmarks/WARP_RESULTS.md#multi-step-cartpole">See all timings, setup costs and accuracy checks</a></p>
-    <h3>What does the bridge cost in a fluid simulation?</h3>
-    <p>On a 64 × 64 grid, four fluid simulation steps and a backward pass took
-      <strong>46.1 ms</strong> in PhiFlow with JAX. Calling the same solver from PyTorch
-      through Gradbridge took <strong>47.0 ms</strong>. The relative difference in the initial
-      velocity gradient was about 1 × 10<sup>−7</sup>.</p>
-    <h3>Keeping a trajectory on the GPU</h3>
-    <p>For 128 fixed systems of order 64, Gradbridge ran 64 steps and computed
-      the gradients of the final state in <strong>1.00 ms</strong> on PyTorch and
-      <strong>1.05 ms</strong> on JAX. The fastest native controls took 2.28 ms and
-      0.99 ms respectively. These FP64 measurements include preparation and
-      compensated gradient accumulation on one RTX 5090 at seed 2243. The
-      optional residual checks were off. No step waits for the CPU.</p>
-    <h3>Reusing a matrix across steps</h3>
-    <p>For fixed, well-conditioned symmetric systems, Gradbridge checks the matrix and
-      computes its inverse in double precision. The timings include setup and 12 steps
-      with local gradients. We use the fastest of six native implementations for each comparison.</p>
-    <table>
-      <caption>Total time on one RTX 5090 in microseconds. Lower is faster.</caption>
-      <thead>
-        <tr><th scope="col" rowspan="2">FP32 inputs</th><th scope="colgroup" colspan="2">JAX</th><th scope="colgroup" colspan="2">PyTorch</th></tr>
-        <tr><th scope="col">Native</th><th scope="col">Gradbridge</th><th scope="col">Native</th><th scope="col">Gradbridge</th></tr>
-      </thead>
-      <tbody>
-        <tr><th scope="row">Dense 32 × 32</th><td>827.6</td><td>947.9</td><td>827.8</td><td>643.4</td></tr>
-        <tr><th scope="row">Dense 64 × 64</th><td>1207.0</td><td>1158.3</td><td>1153.7</td><td>711.1</td></tr>
-        <tr><th scope="row">Dense 128 × 128</th><td>1813.6</td><td>1753.7</td><td>1975.8</td><td>1495.1</td></tr>
-      </tbody>
-    </table>
-    <p class="note">Medians over 56 paired rounds at seed 761. Compilation and warmup are excluded.
-      Native JAX had faster individual steps after setup across both seeds.</p>
-    <p>These optional CUDA solvers have specific shape and precision requirements.
-      See the <a href="https://github.com/aneangel/gradbridge/blob/main/benchmarks/RESULTS.md">complete results and methodology</a>
-      and <a href="https://github.com/aneangel/gradbridge/blob/main/docs/validation.md">gradient checks</a>.</p>
+      <table>
+        <caption>NVIDIA RTX 5090. Median of 30 runs after warmup, in milliseconds. Lower is faster.</caption>
+        <thead><tr><th scope="col">Implementation</th><th scope="col">Direct JAX</th><th scope="col">Via Gradbridge</th></tr></thead>
+        <tbody aria-live="polite">
+          <tr><th scope="row">MuJoCo-Warp</th><td>12.804</td><td>12.721</td></tr>
+          <tr><th scope="row">Fused CartPole</th><td>0.443</td><td>0.436</td></tr>
+        </tbody>
+      </table>
+      <p>At 64 steps and 4,096 carts, the fused implementation ran one GPU kernel in place of 4,736.
+        Its largest control gradient error was 3.48 × 10<sup>−8</sup> against an independent reference.</p>
+      <p class="note">This kernel assumes a frictionless cart with no collisions. It returns final velocities
+        and force gradients. The timings exclude setup and compilation.</p>
+    </div>
+  </section>
+
+  <section class="split" id="speed">
+    <h2>Implementation notes</h2>
+    <div>
+      <p>Compatible frameworks can <a href="https://github.com/aneangel/gradbridge/blob/main/docs/guide.md">share GPU memory</a>.
+        NumPy runs on the CPU and needs a derivative rule or a finite-difference estimate.</p>
+      <p>For repeated simulations, you can <a href="https://github.com/aneangel/gradbridge/blob/main/docs/guide.md#multi-step-warp-rollouts">capture a Warp rollout</a>
+        and its backward pass in one CUDA graph when the output weights are known in advance.</p>
+      <p>For linear systems, the <a href="https://github.com/aneangel/gradbridge/blob/main/benchmarks/RESULTS.md">solver benchmarks</a>
+        cover factor reuse, implicit differentiation and rounding error over long trajectories.</p>
+    </div>
   </section>
 </main>
-<footer>Gradbridge · <a href="https://github.com/aneangel/gradbridge/releases">Releases</a> · <a href="https://github.com/aneangel/gradbridge/blob/main/LICENSE">Apache 2.0</a></footer>
+<footer>
+  <a href="https://github.com/aneangel">Anthony Angeles</a>
+  <a href="https://github.com/aneangel/gradbridge/releases">Releases</a>
+  <a href="https://github.com/aneangel/gradbridge/blob/main/LICENSE">Apache 2.0</a>
+</footer>
 </body>
 </html>

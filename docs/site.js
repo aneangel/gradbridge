@@ -25,10 +25,8 @@ function update() {
   byId("loss").textContent = loss.toFixed(5);
   byId("grad").textContent = gradient.toFixed(5);
   step.disabled = Math.abs(k - 4) < 0.005;
-  byId("direction").textContent = step.disabled ? "The curves match. Try a different stiffness." :
-    gradient < 0 ? "A negative gradient means a stiffer spring would reduce the error." :
-    "A positive gradient means a softer spring would reduce the error.";
-  step.textContent = step.disabled ? "Target reached" : "Take a gradient step";
+  byId("next").textContent = step.disabled ? "—" : (k - 2 * gradient).toFixed(2);
+  step.textContent = step.disabled ? "Target reached" : "Take one step";
   byId("notice").textContent = "Stiffness " + k.toFixed(2) + ", error " + loss.toFixed(5) + ", gradient " + gradient.toFixed(5);
 }
 
@@ -80,13 +78,11 @@ const timings = [
 ];
 
 function showTimes() {
-  const times = timings[byId("workload").selectedIndex];
-  document.querySelectorAll(".times div").forEach((row, i) => {
-    row.querySelector("strong").textContent = (times[i] / 1000).toFixed(3) + " ms";
-    row.style.setProperty("--length", times[i] / Math.max(...times) * 100 + "%");
+  const [direct, bridge, fusedBridge, fusedDirect] = timings[byId("workload").selectedIndex];
+  const values = [direct, bridge, fusedDirect, fusedBridge];
+  document.querySelectorAll("#results td").forEach((cell, i) => {
+    cell.textContent = (values[i] / 1000).toFixed(3);
   });
-  byId("gain").textContent = "The fused Gradbridge run was " + (times[0] / times[2]).toFixed(1) +
-    "× faster than direct MuJoCo-Warp on this workload.";
 }
 
 byId("workload").addEventListener("change", showTimes);
