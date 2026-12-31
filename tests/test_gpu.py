@@ -1216,3 +1216,41 @@ def test_resident_tiled_contraction(framework):
         da = rollout(prepare(m), s, d, g)[1].cpu().numpy()
     for matrix, expected in zip(da, (-1, -big, -3), strict=True):
         np.testing.assert_array_equal(matrix, expected)
+
+
+def test_capture_warp_vjp(dtype, gdata):
+    require_gpu("jax", "warp")
+    x, y, c1, c2 = (gdata[k] for k in ("x", "y", "c1", "c2"))
+    examples = [wp.array(a, device="cuda:0") for a in (x, y)]
+    call = jax.jit(gb.capture_warp_vjp(_warp_fn, *examples))
+    for a, b, u, v in ((x, y, c1, c2), (y, x, -c1, c2), (x, y, c1 * 0, c2 * 0)):
+        args = tuple(jax.device_put(z, gpu_device()) for z in (a, b, u, v))
+        with jax.transfer_guard("disallow"):
+            actual = jax.block_until_ready(call(*args))
+        for z, ref in zip(actual, (*ref_values(a, b), *ref_vjp(a, b, u, v)), strict=True):
+            assert z.device == gpu_device() and z.dtype == a.dtype
+            np.testing.assert_allclose(np.asarray(z), ref, **TOLS[dtype])
+    with pytest.raises(ValueError, match="cotangents"):
+        call(*args[:3], args[2])
+
+
+def test_capture_warp_custom_adjoint(dtype):
+    import gradbridge.warp as adapter
+
+    require_gpu("jax", "warp")
+    example = wp.array(np.ones(4, dtype=dtype), device="cuda:0")
+    out = wp.empty_like(example, requires_grad=True)
+
+    def identity(x):
+        with adapter._tape_paused():
+            wp.copy(out, x)
+        adapter._active_tape().record_func(lambda: wp.copy(x.grad, out.grad), [x, out])
+        return out
+
+    call = jax.jit(gb.capture_warp_vjp(identity, example))
+    inputs = jax.device_put(np.arange(4, dtype=dtype), gpu_device())
+    for scale in (2, -1, 0):
+        seed = inputs * scale
+        value, grad = call(inputs, seed)
+        np.testing.assert_array_equal(np.asarray(value), np.asarray(inputs))
+        np.testing.assert_array_equal(np.asarray(grad), np.asarray(seed))

@@ -23,7 +23,7 @@ import warp as wp
 from . import _convert
 from ._core import DiffFunction, _as_tuple, as_diff_function, infer_n_inputs, split_primals
 
-__all__ = ["from_warp", "to_warp", "invalidate_residuals"]
+__all__ = ["capture_warp_vjp", "from_warp", "to_warp", "invalidate_residuals"]
 
 _FIRST_ORDER_ONLY = "Warp's Tape computes first-order adjoints only (no gradient-of-gradient)"
 
@@ -134,12 +134,13 @@ def _clear_gradients(buffers: wp.array(dtype=_GradientBuffer)):
         words[j] = wp.uint32(0)
 
 
-def _gradient_buffers(tape, device):
+def _gradient_buffers(tape, device, *, exclude=(), minimum=32):
     """Batch small contiguous gradient clears on a captured tape with fixed addresses."""
-    if len(tape.gradients) < 32 or not hasattr(wp.types, "type_size_in_bytes"):
+    gradients = {a: g for a, g in tape.gradients.items() if a not in exclude}
+    if len(gradients) < minimum or not hasattr(wp.types, "type_size_in_bytes"):
         return None
     spans = []
-    for grad in tape.gradients.values():
+    for grad in gradients.values():
         if type(grad) is not wp.array or grad.device != device or not grad.is_contiguous:
             return None
         size = grad.size * wp.types.type_size_in_bytes(grad.dtype)
@@ -162,6 +163,18 @@ def _gradient_buffers(tape, device):
         buffers.append(buf)
     wp.load_module(module=__name__, device=device)
     return wp.array(buffers, dtype=_GradientBuffer, device=device)
+
+
+@contextlib.contextmanager
+def _record_graph(device):
+    # A borrowed XLA stream can lose its Warp registration when another wrapper
+    # is collected. Record on an owned stream and replay on the caller's stream.
+    stream = wp.get_stream(device)
+    if not stream.owner:
+        stream = wp.Stream(device)
+    with wp.ScopedStream(stream, sync_enter=False, sync_exit=False):
+        with wp.ScopedCapture(device=device, force_module_load=False) as cap:
+            yield cap
 
 
 def _warn_capture(name, reason):
@@ -257,7 +270,7 @@ def invalidate_residuals(*arrays):
     _invalidate(None, ranges=(lo, hi))
 
 
-def _zero_gradients(tape):
+def _zero_gradients(tape, *, scan=False, plan=None):
     """Zero every gradient buffer the tape's backward accumulates into.
 
     ``tape.zero()`` clears only what ``tape.gradients`` lists, which Warp fills during a
@@ -265,7 +278,7 @@ def _zero_gradients(tape):
     would carry the previous call's gradients into this one. Registering every recorded launch
     argument first, with Warp's own ``get_adjoint``, makes the list complete.
     """
-    if not tape.gradients:
+    if scan or not tape.gradients:
         gradients, array = tape.gradients, wp.array
         for launch in tape.launches:
             if isinstance(launch, list):
@@ -275,7 +288,114 @@ def _zero_gradients(tape):
                             gradients[arg] = arg.grad
                     elif not _is_plain_value(arg):
                         tape.get_adjoint(arg)  # structs (their array fields) and other arrays
+    # A different allocation during capture invalidates the warmup clear plan.
+    if plan is not None:
+        stable, buffers = plan
+        if all(tape.gradients.get(a) is grad for a, grad in stable.items()):
+            wp.launch(_clear_gradients, dim=(buffers.size, 128), inputs=[buffers], device=buffers.device)
+            remaining = wp.Tape()
+            remaining.gradients.update({a: g for a, g in tape.gradients.items() if a not in stable})
+            remaining.zero()
+            return
     tape.zero()
+
+
+def capture_warp_vjp(fn: Callable, *examples: wp.array):
+    """Build a JAX callable that replays the forward and its seeded adjoint together.
+
+    Pass CUDA Warp arrays as examples. Construction runs both passes once. The
+    callable takes the same primals followed by one cotangent per output and
+    returns a tuple of outputs followed by input gradients. Use fixed shapes
+    and float32 or float64 arrays on one device. Inputs are borrowed read-only.
+
+    The launch sequence, scalar parameters and scratch addresses must be stable.
+    Only scratch may be mutated. JAX can eliminate unused calls.
+    Give each callable exclusive use of its scratch, including during replay.
+    Custom tape callbacks must enqueue capture-safe work on the current stream.
+    """
+    from .jax import _ffi_signature
+
+    if not examples or not isinstance(examples[0], wp.array) or not examples[0].device.is_cuda:
+        raise ValueError("expected CUDA Warp array examples")
+    device = examples[0].device
+    n = len(examples)
+
+    def specs(arrays):
+        result = []
+        for a in arrays:
+            if (
+                not isinstance(a, wp.array)
+                or a.device != device
+                or not a.size
+                or a.dtype not in (wp.float32, wp.float64)
+                or not a.is_contiguous
+            ):
+                raise ValueError("expected nonempty contiguous float32 or float64 arrays on one CUDA device")
+            result.append((a.shape, np.dtype(a.dtype._type_)))
+        return result
+
+    def forward(xs):
+        with wp.Tape() as tape:
+            ys = _as_tuple(fn(*xs))
+        if (
+            not ys
+            or any(not isinstance(y, wp.array) or y.grad is None for y in ys)
+            or len(set(ys)) != len(ys)
+        ):
+            raise ValueError("expected distinct Warp outputs with requires_grad=True")
+        return tape, ys
+
+    def backward(tape, xs, ys, seeds, plan=None):
+        for x in xs:
+            tape.gradients[x] = x.grad
+        _zero_gradients(tape, scan=True, plan=plan)
+        tape.backward(grads=dict(zip(ys, seeds, strict=True)))
+
+    inputs = specs(examples)
+    with wp.ScopedDevice(device):
+        warm = tuple(wp.clone(a, requires_grad=True) for a in examples)
+        tape, outputs = forward(warm)
+        values = specs(outputs)
+        backward(tape, warm, outputs, [wp.zeros_like(y, requires_grad=False) for y in outputs])
+        stable = {a: g for a, g in tape.gradients.items() if a not in warm}
+        buffers = _gradient_buffers(tape, device, exclude=warm, minimum=8)
+        plan = (stable, buffers) if buffers is not None else None
+        wp.synchronize_device(device)
+
+    def body(args, results):
+        if args[0].device != device:
+            raise ValueError(f"expected JAX inputs on {device}")
+        # Bind the adjoints directly to XLA's result buffers for this graph.
+        xs = tuple(
+            wp.array(ptr=a.ptr, shape=a.shape, dtype=a.dtype, device=device, grad=g, requires_grad=True)
+            for a, g in zip(args[:n], results[len(values) :], strict=True)
+        )
+        tape, ys = forward(xs)
+        if specs(ys) != values:
+            raise ValueError("Warp output signature changed during capture")
+        backward(tape, xs, ys, args[n:], plan)
+        for dst, src in zip(results[: len(values)], ys, strict=True):
+            wp.copy(dst, src)
+
+    signature = inputs + values
+    fn_ffi, dims = _ffi_signature(wp, body, "warp_vjp", signature, values + inputs)
+    ffi = wp.jax_callable(
+        fn_ffi,
+        num_outputs=len(dims),
+        output_dims=dims,
+        graph_mode=wp.JaxCallableGraphMode.WARP,
+        vmap_method="sequential",
+        has_side_effect=False,
+    )
+
+    def call(*args):
+        if len(args) != len(signature) or any(
+            a.shape != shape or a.dtype != dtype for a, (shape, dtype) in zip(args, signature)
+        ):
+            raise ValueError(f"expected primals and cotangents with signatures {signature}")
+        return tuple(ffi(*args))
+
+    return call
 
 
 def _torch_cuda(t) -> bool:
@@ -348,7 +468,7 @@ def from_warp(
         static = [wp.empty_like(x, requires_grad=x.requires_grad) for x in wxs]
         tape = wp.Tape()
         try:
-            with wp.ScopedCapture(device=device, force_module_load=False) as cap:
+            with _record_graph(device) as cap:
                 with tape:
                     outs = _as_tuple(fn(*static))
         except Exception as e:
@@ -404,7 +524,7 @@ def from_warp(
                     try:
                         device = g.wxs[0].device
                         g.clear = _gradient_buffers(g.tape, device)
-                        with wp.ScopedCapture(device=device, force_module_load=False) as cap:
+                        with _record_graph(device) as cap:
                             if g.clear is None:
                                 g.tape.zero()
                             else:

@@ -36,6 +36,7 @@ __all__ = [
     "from_jax",
     "from_tf",
     "from_numpy",
+    "capture_warp_vjp",
     "from_warp",
     "to_torch",
     "to_jax",
@@ -105,6 +106,13 @@ def from_numpy(fn, **kwargs):
     from .numpy import from_numpy as _f
 
     return _f(fn, **kwargs)
+
+
+def capture_warp_vjp(fn, *examples):
+    """Capture both Warp passes for JAX. See :func:`gradbridge.warp.capture_warp_vjp`."""
+    from .warp import capture_warp_vjp as _f
+
+    return _f(fn, *examples)
 
 
 def from_warp(fn, **kwargs):

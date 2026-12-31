@@ -262,11 +262,23 @@ def _make_ffi_callable(wp, dfn: DiffFunction, ins, outs):
         if out_arrays[0].device.is_cuda:
             wp.synchronize_stream(wp.get_stream(out_arrays[0].device))
 
+    fn, output_dims = _ffi_signature(wp, body, dfn.name, ins, outs)
+    ffi_fn = wp.jax_callable(
+        fn,
+        num_outputs=len(outs),
+        graph_mode=wp.JaxCallableGraphMode.NONE,
+        vmap_method="sequential",
+        has_side_effect=dfn.has_side_effects,  # never dropped as dead code, never repeated
+    )
+    return ffi_fn, output_dims
+
+
+def _ffi_signature(wp, body, name, ins, outs):
     n_in, n_out = len(ins), len(outs)
     in_names = [f"x{i}" for i in range(n_in)]
     out_names = [f"y{i}" for i in range(n_out)]
     params = ", ".join(in_names + out_names)
-    namespace = {"_body": body}
+    namespace = {"_body": body, "__name__": body.__module__}
     exec(  # noqa: S102 - builds a fixed-arity signature; jax_callable reads the annotations
         f"def _bridge({params}):\n    _body(({', '.join(in_names)},), ({', '.join(out_names)},))\n", namespace
     )
@@ -275,16 +287,9 @@ def _make_ffi_callable(wp, dfn: DiffFunction, ins, outs):
         name: wp.array(dtype=_convert.warp_scalar_dtype(np.dtype(dtype)), ndim=len(shape))
         for name, (shape, dtype) in zip(in_names + out_names, ins + outs)
     }
-    fn.__qualname__ = fn.__name__ = f"gradbridge_{dfn.name}"
-    ffi_fn = wp.jax_callable(
-        fn,
-        num_outputs=n_out,
-        graph_mode=wp.JaxCallableGraphMode.NONE,
-        vmap_method="sequential",
-        has_side_effect=dfn.has_side_effects,  # never dropped as dead code, never repeated
-    )
+    fn.__qualname__ = fn.__name__ = f"gradbridge_{name}"
     output_dims = {name: shape for name, (shape, _) in zip(out_names, outs)}
-    return ffi_fn, output_dims
+    return fn, output_dims
 
 
 def _vjp_wrapped(dfn: DiffFunction):
